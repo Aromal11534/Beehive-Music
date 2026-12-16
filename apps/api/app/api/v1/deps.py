@@ -4,6 +4,7 @@ from fastapi import Depends, Header, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import decode_access_token
 from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
@@ -39,6 +40,13 @@ async def get_current_user(
 
     if not user.is_active:
         raise AuthenticationError("Account is deactivated")
+
+    admin_ids = get_settings().admin_discord_id_set
+    if admin_ids:
+        expected_admin = bool(user.discord_id and user.discord_id in admin_ids)
+        if user.is_admin != expected_admin:
+            user.is_admin = expected_admin
+            await db.flush()
 
     return user
 

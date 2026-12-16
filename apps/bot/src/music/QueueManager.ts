@@ -4,6 +4,8 @@
 
 import { QueueTrack, LoopMode } from '../types';
 
+const MAX_HISTORY = 100;
+
 export interface QueueSnapshot {
   version: 1;
   tracks: QueueTrack[];
@@ -32,7 +34,7 @@ export class QueueManager {
     const queue = new QueueManager();
     queue.loopMode = snapshot.loopMode;
     queue.volume = snapshot.volume;
-    queue.history = snapshot.history.map((track) => queue.withQueueId(track));
+    queue.history = snapshot.history.slice(-MAX_HISTORY).map((track) => queue.withQueueId(track));
 
     const restoredTracks = snapshot.current
       ? [snapshot.current, ...snapshot.tracks]
@@ -64,54 +66,54 @@ export class QueueManager {
       return this.current;
     }
 
-    if (this.current) {
-      this.history.push(this.current);
-      if (this.history.length > 100) this.history.shift();
-    }
+    return this.advance([]);
+  }
 
-    if (this.loopMode === 'queue' && this.tracks.length === 0 && this.history.length > 0) {
-      this.tracks = [...this.history];
-      this.history = [];
+  private advance(skipped: QueueTrack[]): QueueTrack | null {
+    if (this.current) skipped.unshift(this.withQueueId(this.current));
+    this.history.push(...skipped);
+    if (this.history.length > MAX_HISTORY) {
+      this.history.splice(0, this.history.length - MAX_HISTORY);
     }
-
-    const next = this.tracks.shift() || null;
-    this.current = next;
-    return next;
+    if (this.loopMode === 'queue') this.tracks.push(...skipped);
+    this.current = this.tracks.shift() ?? null;
+    return this.current;
   }
 
   previous(): QueueTrack | null {
     const prev = this.history.pop();
-    if (prev) {
-      if (this.current) {
-        this.tracks.unshift(this.current);
-      }
-      this.current = prev;
-      return prev;
-    }
-    return null;
+    if (!prev) return null;
+
+    // In queue loop mode the previous entry can already be queued for replay.
+    const isPrevious = (track: QueueTrack) =>
+      track === prev || (prev.queueId !== undefined && track.queueId === prev.queueId);
+    const queuedIndex = this.tracks.findIndex(isPrevious);
+    if (queuedIndex >= 0) this.tracks.splice(queuedIndex, 1);
+    if (this.current && !isPrevious(this.current)) this.tracks.unshift(this.withQueueId(this.current));
+    this.current = prev;
+    return prev;
   }
 
-  remove(index: number): QueueTrack | null {
-    if (index < 0 || index >= this.tracks.length) return null;
+  private matchesEntry(index: number, expectedId?: string): boolean {
+    const track = this.tracks[index];
+    return track !== undefined && (expectedId === undefined || track.queueId === expectedId);
+  }
+
+  remove(index: number, expectedId?: string): QueueTrack | null {
+    if (!this.matchesEntry(index, expectedId)) return null;
     return this.tracks.splice(index, 1)[0] || null;
   }
 
-  move(from: number, to: number): boolean {
-    if (from < 0 || from >= this.tracks.length || to < 0 || to >= this.tracks.length) return false;
+  move(from: number, to: number, sourceId?: string, targetId?: string): boolean {
+    if (!this.matchesEntry(from, sourceId) || !this.matchesEntry(to, targetId)) return false;
     const [track] = this.tracks.splice(from, 1);
     this.tracks.splice(to, 0, track);
     return true;
   }
 
-  jump(index: number): QueueTrack | null {
-    if (index < 0 || index >= this.tracks.length) return null;
-    // Skip everything before the index
-    const skipped = this.tracks.splice(0, index);
-    if (this.current) this.history.push(this.current);
-    this.history.push(...skipped);
-    const track = this.tracks.shift() || null;
-    this.current = track;
-    return track;
+  jump(index: number, expectedId?: string): QueueTrack | null {
+    if (!this.matchesEntry(index, expectedId)) return null;
+    return this.advance(this.tracks.splice(0, index));
   }
 
   shuffle(): void {

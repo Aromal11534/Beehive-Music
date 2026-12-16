@@ -35,16 +35,12 @@ class ConnectionManager:
         logger.info("WebSocket disconnected for guild %s", guild_id)
 
     async def broadcast_to_guild(self, guild_id: str, message: dict):
-        if guild_id in self.active_connections:
-            data = json.dumps(message)
-            dead = set()
-            for ws in self.active_connections[guild_id]:
-                try:
-                    await ws.send_text(data)
-                except Exception:
-                    dead.add(ws)
-            for ws in dead:
-                self.active_connections[guild_id].discard(ws)
+        data = json.dumps(message)
+        for ws in tuple(self.active_connections.get(guild_id, ())):
+            try:
+                await ws.send_text(data)
+            except Exception:
+                self.disconnect(ws, guild_id)
 
     async def handle_track_start(self, payload: dict):
         from app.core.database import async_session_factory

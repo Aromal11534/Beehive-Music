@@ -9,6 +9,7 @@ import { BotCommand, QueueTrack } from './types';
 import { MusicManager } from './music/MusicManager';
 import { RedisService } from './services/RedisService';
 import { GuildSyncService } from './services/GuildSyncService';
+import { isAuthorizedBotAdd } from './utils/guildGuard';
 
 // Import commands
 import { play, setMusicManager as setPlayMM } from './commands/music/play';
@@ -143,8 +144,22 @@ async function main() {
     await guildSync.syncGuilds();
   });
 
-  // Event: Guild joined — sync the new guild
-  client.on(Events.GuildCreate, async () => {
+  // Event: Guild joined — enforce ADMIN_DISCORD_IDS before syncing the new guild
+  client.on(Events.GuildCreate, async (guild) => {
+    const verdict = await isAuthorizedBotAdd(
+      guild,
+      client.user?.id ?? null,
+      config.adminDiscordIds
+    );
+    if (!verdict.allowed) {
+      console.warn(
+        `[Security] Leaving unauthorized guild "${guild.name}" (${guild.id}): reason=${verdict.reason}, inviter=${verdict.inviterId ?? 'unknown'}`
+      );
+      await guild.leave().catch((err) => {
+        console.error(`[Security] Failed to leave unauthorized guild ${guild.id}:`, err);
+      });
+      return;
+    }
     await guildSync.syncGuilds();
   });
 
@@ -168,6 +183,24 @@ async function main() {
     }
   });
 
+  const resolveUserVoiceChannelId = async (
+    guild: NonNullable<ReturnType<typeof client.guilds.cache.get>>,
+    userId: string
+  ): Promise<string | null> => {
+    const cachedVoiceState = guild.voiceStates.cache.get(userId);
+    if (cachedVoiceState) {
+      return cachedVoiceState.channelId ?? null;
+    }
+
+    const cachedMember = guild.members.cache.get(userId);
+    if (cachedMember) {
+      return cachedMember.voice.channelId ?? null;
+    }
+
+    const member = await guild.members.fetch(userId).catch(() => null);
+    return member?.voice.channel?.id ?? null;
+  };
+
   const getAuthorizedVoiceChannel = async (
     guildId: string,
     userId: unknown
@@ -175,8 +208,7 @@ async function main() {
     if (typeof userId !== 'string' || !userId) return null;
     const guild = client.guilds.cache.get(guildId);
     if (!guild) return null;
-    const member = await guild.members.fetch(userId).catch(() => null);
-    const memberChannelId = member?.voice.channel?.id;
+    const memberChannelId = await resolveUserVoiceChannelId(guild, userId);
     if (!memberChannelId) return null;
 
     const activeChannelId = musicManager.shoukaku.connections.get(guildId)?.channelId;
@@ -192,6 +224,12 @@ async function main() {
     let command: Record<string, unknown> = {};
     try {
       command = JSON.parse(message) as Record<string, unknown>;
+      const queueId = command.queue_id;
+      const targetId = command.target_queue_id;
+      if ((queueId !== undefined && typeof queueId !== 'string') ||
+          (targetId !== undefined && typeof targetId !== 'string')) {
+        throw new Error('Invalid queue item ID.');
+      }
       if (command.action !== 'leave') {
         const controllerChannel = await getAuthorizedVoiceChannel(guildId, command.user_id);
         if (!controllerChannel) {
@@ -288,15 +326,15 @@ async function main() {
         }
         case 'remove': {
           if (Number.isInteger(command.index)) {
-            if (!(await musicManager.removeQueuedTrack(guildId, command.index as number))) {
-              throw new Error('Queue item no longer exists.');
+            if (!(await musicManager.removeQueuedTrack(guildId, command.index as number, queueId))) {
+              throw new Error('Queue item changed before it could be removed.');
             }
           } else throw new Error('Invalid queue index.');
           break;
         }
         case 'move': {
           if (Number.isInteger(command.from) && Number.isInteger(command.to)) {
-            if (!(await musicManager.moveQueuedTrack(guildId, command.from as number, command.to as number))) {
+            if (!(await musicManager.moveQueuedTrack(guildId, command.from as number, command.to as number, queueId, targetId))) {
               throw new Error('Queue items changed before the move completed.');
             }
           } else throw new Error('Invalid queue indexes.');
@@ -304,8 +342,8 @@ async function main() {
         }
         case 'jump': {
           if (Number.isInteger(command.index)) {
-            if (!(await musicManager.jumpTo(guildId, command.index as number))) {
-              throw new Error('Queue item no longer exists.');
+            if (!(await musicManager.jumpTo(guildId, command.index as number, queueId))) {
+              throw new Error('Queue item changed or could not be played.');
             }
           } else throw new Error('Invalid queue index.');
           break;
@@ -408,8 +446,7 @@ async function main() {
 
     const guild = client.guilds.cache.get(guild_id);
     if (!guild) throw new Error('The bot is not in this Discord server');
-    const member = await guild.members.fetch(user_discord_id).catch(() => null);
-    const voiceChannelId = member?.voice.channel?.id;
+    const voiceChannelId = await resolveUserVoiceChannelId(guild, user_discord_id);
     if (!voiceChannelId) {
       throw new Error('Join a voice channel before starting playback');
     }
@@ -428,7 +465,6 @@ async function main() {
       ? data.max_song_duration_ms
       : undefined;
     const queueTracks: QueueTrack[] = tracksToAdd.map((item) => ({
-      encoded: item.encoded,
       title: item.title || 'Unknown Track',
       author: item.author || 'Unknown Artist',
       url: item.url || item.identifier || '',

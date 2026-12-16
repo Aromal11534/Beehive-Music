@@ -184,7 +184,8 @@ class GuildService:
     async def update_settings(self, guild_id: int, **kwargs) -> ServerSettings:
         settings = await self.get_settings(guild_id)
         for key, value in kwargs.items():
-            if value is not None and hasattr(settings, key):
+            column = ServerSettings.__table__.columns.get(key)
+            if column is not None and (value is not None or column.nullable):
                 setattr(settings, key, value)
         settings.updated_at = datetime.now(timezone.utc)
         await self.db.flush()

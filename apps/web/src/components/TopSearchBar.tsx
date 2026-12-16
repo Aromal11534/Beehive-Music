@@ -82,7 +82,7 @@ export function TopSearchBar() {
   };
 
   return (
-    <div className="relative w-full max-w-md ml-4" ref={containerRef}>
+    <div className="relative w-full" ref={containerRef}>
       <form onSubmit={handleSearch} className="flex gap-2 w-full">
         <div className="relative flex-1">
           <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />

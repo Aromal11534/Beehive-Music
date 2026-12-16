@@ -1,7 +1,5 @@
 """Playlist endpoints."""
 
-import logging
-
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,7 +15,6 @@ from app.services.playlist_service import PlaylistService
 from app.models.user import User
 
 router = APIRouter(prefix="/playlists", tags=["Playlists"])
-logger = logging.getLogger(__name__)
 
 
 @router.get("", response_model=list[PlaylistResponse])
@@ -77,28 +74,12 @@ async def import_playlist(
     )
     playlist = await service.create_playlist(playlist_create, current_user.id)
     
-    added_count = 0
-    for track_data in imported_data["tracks"]:
-        try:
-            async with db.begin_nested():
-                track_add = PlaylistTrackAdd(**track_data)
-                await service.add_track(
-                    playlist.id,
-                    track_add,
-                    current_user.id,
-                    current_user.is_admin,
-                )
-            added_count += 1
-        except Exception as exc:
-            logger.warning(
-                "Skipped invalid playlist import track title=%r error=%s",
-                track_data.get("track_title"),
-                type(exc).__name__,
-            )
-            
+    playlist = await service.append_imported_tracks(
+        playlist.id, imported_data["tracks"], current_user.id, current_user.is_admin
+    )
     return PlaylistResponse(
         **{c.name: getattr(playlist, c.name) for c in playlist.__table__.columns},
-        track_count=added_count,
+        track_count=len(playlist.tracks),
     )
 
 
@@ -123,23 +104,9 @@ async def append_playlist(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
         
-    added_count = 0
-    # Add all tracks
-    for track_data in imported_data["tracks"]:
-        try:
-            async with db.begin_nested():
-                track_add = PlaylistTrackAdd(**track_data)
-                await service.add_track(playlist_id, track_add, current_user.id, current_user.is_admin)
-            added_count += 1
-        except Exception as exc:
-            logger.warning(
-                "Skipped playlist append track title=%r error=%s",
-                track_data.get("track_title"),
-                type(exc).__name__,
-            )
-
-    # Re-fetch playlist to get updated track count
-    playlist = await service.get_playlist(playlist_id)
+    playlist = await service.append_imported_tracks(
+        playlist_id, imported_data["tracks"], current_user.id, current_user.is_admin
+    )
     return PlaylistResponse(
         **{c.name: getattr(playlist, c.name) for c in playlist.__table__.columns},
         track_count=len(playlist.tracks),

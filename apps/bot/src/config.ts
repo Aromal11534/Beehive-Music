@@ -23,6 +23,10 @@ export const config = {
   discordToken: process.env.DISCORD_BOT_TOKEN || '',
   discordClientId: process.env.DISCORD_CLIENT_ID || '',
   discordDevGuildId: process.env.DISCORD_DEV_GUILD_ID || '',
+  adminDiscordIds: (process.env.ADMIN_DISCORD_IDS || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean),
 
   // Lavalink
   lavalink: {

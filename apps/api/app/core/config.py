@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings
 from pydantic import Field, model_validator
 from functools import lru_cache
 from pathlib import Path
+from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
@@ -23,19 +24,20 @@ class Settings(BaseSettings):
     postgres_db: str = Field(default="beehive", alias="POSTGRES_DB")
 
     @property
-    def database_url(self) -> str:
-        return (
-            f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+    def database_url(self) -> URL:
+        return URL.create(
+            "postgresql+asyncpg",
+            username=self.postgres_user,
+            password=self.postgres_password,
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
         )
 
     @property
-    def database_url_sync(self) -> str:
+    def database_url_sync(self) -> URL:
         """Synchronous URL for Alembic migrations and CLI tools."""
-        return (
-            f"postgresql+psycopg://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
+        return self.database_url.set(drivername="postgresql+psycopg")
 
     # ── Redis ────────────────────────────────────────────
     redis_url: str = Field(default="redis://localhost:6379/0", alias="REDIS_URL")
@@ -74,6 +76,8 @@ class Settings(BaseSettings):
     # Discord OAuth
     discord_client_id: str | None = Field(default=None, alias="DISCORD_CLIENT_ID")
     discord_client_secret: str | None = Field(default=None, alias="DISCORD_CLIENT_SECRET")
+    discord_bot_token: str | None = Field(default=None, alias="DISCORD_BOT_TOKEN")
+    admin_discord_ids: str = Field(default="", alias="ADMIN_DISCORD_IDS")
     discord_redirect_uri: str | None = Field(default=None, alias="DISCORD_REDIRECT_URI")
     public_discord_redirect_uri: str | None = Field(
         default=None,
@@ -90,12 +94,36 @@ class Settings(BaseSettings):
     frontend_url: str = Field(default="http://localhost:3000", alias="FRONTEND_URL")
 
     @property
-    def allowed_discord_redirect_uri(self) -> str:
-        return (
+    def admin_discord_id_set(self) -> set[str]:
+        return {item.strip() for item in self.admin_discord_ids.split(",") if item.strip()}
+
+    def is_admin_discord_user(self, discord_id: str | None) -> bool:
+        admin_ids = self.admin_discord_id_set
+        if not admin_ids:
+            return False
+        return bool(discord_id and str(discord_id) in admin_ids)
+
+    @property
+    def allowed_discord_redirect_uris(self) -> set[str]:
+        raw = (
             self.discord_redirect_uri
             or self.public_discord_redirect_uri
             or f"{self.frontend_url.rstrip('/')}/auth/discord/callback"
         )
+        return {uri.strip() for uri in raw.split(",") if uri.strip()}
+
+    @property
+    def allowed_discord_redirect_uri(self) -> str:
+        uris = [
+            uri.strip()
+            for uri in (
+                self.discord_redirect_uri
+                or self.public_discord_redirect_uri
+                or f"{self.frontend_url.rstrip('/')}/auth/discord/callback"
+            ).split(",")
+            if uri.strip()
+        ]
+        return uris[0]
 
     @model_validator(mode="after")
     def reject_unsafe_production_secrets(self):

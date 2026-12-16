@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useState, Suspense } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useState, Suspense } from 'react';
+import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { api, ApiError } from '@/lib/api';
@@ -55,7 +56,9 @@ function PlaylistsContent() {
   const { guilds, selectedGuild } = useGuilds();
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
   const [shuffleEnabled, setShuffleEnabled] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [listRevision, reloadList] = useReducer((revision: number) => revision + 1, 0);
+  const [detailRevision, reloadDetail] = useReducer((revision: number) => revision + 1, 0);
 
   const blurAfterClick = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.currentTarget.blur();
@@ -67,14 +70,9 @@ function PlaylistsContent() {
   const initialName = searchParams.get('name');
   const initialType = searchParams.get('type');
 
-  const [selectedPlaylist, setSelectedPlaylist] = useState<DisplayPlaylist | null>(
-    initialId && initialName ? {
-      id: initialType === 'dynamic' ? initialId : Number(initialId),
-      name: initialName,
-      playlist_type: 'server',
-      tracks: []
-    } : null
-  );
+  const parsedId = Number(initialId);
+  const savedId = initialType !== 'dynamic' && Number.isSafeInteger(parsedId) && parsedId > 0 ? parsedId : null;
+  const [detail, setDetail] = useState<{ id: number; data?: PlaylistDetail; error?: string } | null>(null);
 
   const fetchPlaylists = useCallback(async () => {
     let personal: PlaylistSummary[] = [];
@@ -101,25 +99,28 @@ function PlaylistsContent() {
     return { personal, server, error: firstError };
   }, [selectedGuild, guilds]);
 
-  const loadPlaylists = useCallback(async () => {
-    setLoadError(null);
-    const { personal, server, error } = await fetchPlaylists();
-    setPersonalPlaylists(personal);
-    setServerPlaylists(server);
-    setLoadError(error);
-  }, [fetchPlaylists]);
-
   useEffect(() => {
     let cancelled = false;
     void fetchPlaylists().then(({ personal, server, error }) => {
       if (!cancelled) {
         setPersonalPlaylists(personal);
         setServerPlaylists(server);
-        setLoadError(error);
+        setListError(error);
       }
     });
     return () => { cancelled = true; };
-  }, [fetchPlaylists]);
+  }, [fetchPlaylists, listRevision]);
+
+  useEffect(() => {
+    if (savedId === null) return;
+    let active = true;
+    void api.get<PlaylistDetail>(`/playlists/${savedId}`).then(data => {
+      if (active) setDetail({ id: savedId, data });
+    }).catch((error: unknown) => {
+      if (active) setDetail({ id: savedId, error: getErrorMessage(error, 'Failed to load playlist.') });
+    });
+    return () => { active = false; };
+  }, [savedId, detailRevision]);
 
   const createPlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -140,7 +141,7 @@ function PlaylistsContent() {
       await api.post('/playlists', payload);
       setNewName('');
       setShowCreate(false);
-      loadPlaylists();
+      reloadList();
     } catch (err: unknown) {
       alert(getErrorMessage(err, "Failed to create playlist. You might not have DJ/Admin permissions."));
     }
@@ -152,9 +153,9 @@ function PlaylistsContent() {
     setImporting(true);
 
     try {
-      let p;
-      if (selectedPlaylist && typeof selectedPlaylist.id === 'number') {
-        p = await api.post<PlaylistDetail>(`/playlists/${selectedPlaylist.id}/import`, { url: importUrl });
+      if (savedId !== null) {
+        await api.post(`/playlists/${savedId}/import`, { url: importUrl });
+        reloadDetail();
       } else {
         const payload: ImportPlaylistPayload = { url: importUrl, playlist_type: activeTab };
         if (activeTab === 'server') {
@@ -166,31 +167,17 @@ function PlaylistsContent() {
           }
           payload.owner_guild_id = g.guild_id;
         }
-        p = await api.post<PlaylistDetail>('/playlists/import', payload);
+        const p = await api.post<PlaylistSummary>('/playlists/import', payload);
+        router.push(`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`);
       }
 
       setImportUrl('');
       setShowImportModal(false);
-      loadPlaylists();
-      loadPlaylist(p.id);
-
-      if (!selectedPlaylist) {
-        router.push(`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`);
-      }
+      reloadList();
     } catch (err: unknown) {
       alert(getErrorMessage(err, "Failed to import playlist."));
     } finally {
       setImporting(false);
-    }
-  };
-
-  const loadPlaylist = async (id: number) => {
-    try {
-      const data = await api.get<PlaylistDetail>(`/playlists/${id}`);
-      setSelectedPlaylist(data);
-    } catch (error: unknown) {
-      setLoadError(getErrorMessage(error, 'Failed to load playlist.'));
-      setSelectedPlaylist(null);
     }
   };
 
@@ -199,66 +186,42 @@ function PlaylistsContent() {
   const isPlaying = !!(state && state.is_playing && !state.is_paused);
   const queue = state?.queue;
 
-  useEffect(() => {
-    let cancelled = false;
-
-    async function syncSelectedPlaylist() {
-      await Promise.resolve();
-      if (cancelled) return;
-
-      if (initialType === 'dynamic' && initialId && initialName) {
-        const currentQueue = queue ?? [];
-        const featuredTracks = track ? [track, ...currentQueue].slice(0, 6) : currentQueue.slice(0, 6);
-        let tracksData: PlayerTrack[] = [];
-
-        if (initialId === 'daily-mix') {
-          tracksData = featuredTracks;
-        } else if (initialId === 'quick-picks') {
-          tracksData = currentQueue.slice(0, 8).reverse();
-        } else if (initialId === 'listen-again') {
-          tracksData = currentQueue.slice(2, 10);
-        }
-
-        setSelectedPlaylist({
-          id: initialId,
-          name: initialName,
-          playlist_type: 'server',
-          track_count: tracksData.length,
-          tracks: tracksData.map((item, index) => {
-            const trackUrl = item.track_url || item.url || '';
-            return {
-              id: index,
-              playlist_id: initialId,
-              track_title: item.track_title || item.title || 'Unknown Track',
-              track_author: item.track_author || item.author || 'Unknown Artist',
-              track_url: trackUrl,
-              track_identifier: item.track_identifier || item.identifier || null,
-              source: item.source || (trackUrl.includes('spotify') ? 'spotify' : 'youtube'),
-              duration_ms: item.duration_ms || item.duration || 0,
-              artwork_url: item.artwork_url || item.artworkUrl || '',
-              position: index,
-              added_at: new Date().toISOString(),
-            };
-          }),
-        });
-      } else if (initialId) {
-        try {
-          const data = await api.get<PlaylistDetail>(`/playlists/${Number(initialId)}`);
-          if (!cancelled) setSelectedPlaylist(data);
-        } catch (error: unknown) {
-          if (!cancelled) {
-            setLoadError(getErrorMessage(error, 'Failed to load playlist.'));
-            setSelectedPlaylist(null);
-          }
-        }
-      } else {
-        setSelectedPlaylist(null);
-      }
+  const mix = useMemo<DisplayPlaylist | null>(() => {
+    if (initialType !== 'dynamic' || !initialId || !initialName) return null;
+    const currentQueue = queue ?? [];
+    let items: PlayerTrack[] = [];
+    if (initialId === 'daily-mix') {
+      items = (track ? [track, ...currentQueue] : currentQueue).slice(0, 6);
+    } else if (initialId === 'quick-picks') {
+      items = currentQueue.slice(0, 8).reverse();
+    } else if (initialId === 'listen-again') {
+      items = currentQueue.slice(2, 10);
     }
-
-    void syncSelectedPlaylist();
-    return () => { cancelled = true; };
+    return {
+      id: initialId,
+      name: initialName,
+      playlist_type: 'server',
+      track_count: items.length,
+      tracks: items.map((item, index) => {
+        const trackUrl = item.track_url || item.url || '';
+        return {
+          id: index, playlist_id: initialId, position: index,
+          track_title: item.track_title || item.title || 'Unknown Track',
+          track_author: item.track_author || item.author || 'Unknown Artist',
+          track_url: trackUrl,
+          track_identifier: item.track_identifier || item.identifier || null,
+          source: item.source || (trackUrl.includes('spotify') ? 'spotify' : 'youtube'),
+          duration_ms: item.duration_ms || item.duration || 0,
+          artwork_url: item.artwork_url || item.artworkUrl || '',
+        };
+      }),
+    };
   }, [initialId, initialName, initialType, track, queue]);
+
+  const currentDetail = detail?.id === savedId ? detail : null;
+  const selectedPlaylist = mix ?? currentDetail?.data;
+  const detailView = savedId !== null || !!mix;
+  const loadError = detailView ? currentDetail?.error : listError;
 
   const formatDuration = (ms: number) => {
     const s = Math.floor(ms / 1000);
@@ -321,7 +284,8 @@ function PlaylistsContent() {
     if (!selectedPlaylist || typeof selectedPlaylist.id !== 'number') return;
     try {
       await api.delete(`/playlists/${selectedPlaylist.id}/tracks/${trackId}`);
-      loadPlaylist(selectedPlaylist.id);
+      reloadDetail();
+      reloadList();
     } catch {
       toast.error("Failed to remove track.");
     }
@@ -366,9 +330,9 @@ function PlaylistsContent() {
 
     try {
       await api.delete(`/playlists/${selectedPlaylist.id}`);
-      setSelectedPlaylist(null);
       setShowDeleteModal(false);
-      loadPlaylists();
+      router.replace('/playlists');
+      reloadList();
       toast.success("Playlist deleted");
     } catch (err: unknown) {
       toast.error(getErrorMessage(err, "Failed to delete playlist."));
@@ -389,7 +353,7 @@ function PlaylistsContent() {
               {loadError ? (
                 <div className="relative z-20 m-4 flex items-center justify-between gap-4 rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200">
                   <span>{loadError}</span>
-                  <button onClick={() => void loadPlaylists()} className="shrink-0 rounded-full bg-white/10 px-3 py-1.5 font-semibold text-white transition hover:bg-white/15">Retry</button>
+                  <button onClick={detailView ? reloadDetail : reloadList} className="shrink-0 rounded-full bg-white/10 px-3 py-1.5 font-semibold text-white transition hover:bg-white/15">Retry</button>
                 </div>
               ) : null}
 
@@ -402,31 +366,24 @@ function PlaylistsContent() {
 
                 <div className="relative flex flex-col md:flex-row md:items-end justify-between gap-4">
                   <div>
-                    {selectedPlaylist ? (
-                      <button onClick={() => {
-                        setSelectedPlaylist(null);
-                        if (initialType === 'dynamic') {
-                          router.push('/dashboard');
-                        } else {
-                          router.push('/playlists');
-                        }
-                      }} className="mb-2 text-emerald-400 hover:text-emerald-300 flex items-center gap-2 text-sm font-semibold transition">
+                    {detailView ? (
+                      <Link href={mix ? '/' : '/playlists'} className="mb-2 text-emerald-400 hover:text-emerald-300 flex items-center gap-2 text-sm font-semibold transition">
                         <Icon name="arrow-left" className="w-4 h-4" />
-                        {initialType === 'dynamic' ? 'Back to Now Playing' : 'Back to Playlists'}
-                      </button>
+                        {mix ? 'Back to Now Playing' : 'Back to Playlists'}
+                      </Link>
                     ) : (
                       <p className="text-sm font-semibold text-zinc-300">Your Collection</p>
                     )}
                     <h1 className="mt-1 text-4xl font-black tracking-tight text-white md:text-5xl">
-                      {selectedPlaylist ? selectedPlaylist.name : 'Playlists'}
+                      {selectedPlaylist?.name ?? (detailView ? initialName || 'Playlist' : 'Playlists')}
                     </h1>
                     <p className="mt-3 max-w-xl text-sm text-zinc-300">
                       {selectedPlaylist
                         ? `${selectedPlaylist.track_count || 0} tracks • ${selectedPlaylist.playlist_type}`
-                        : 'Create, manage, and play your personal and server music collections.'}
+                        : detailView ? (loadError ? '' : 'Loading tracks…') : 'Create, manage, and play your personal and server music collections.'}
                     </p>
                   </div>
-                  {!selectedPlaylist && (
+                  {!detailView && (
                     <div className="flex items-center gap-2 shrink-0 mt-4 md:mt-0 pb-2">
                       <button
                         onClick={() => setShowCreate(true)}
@@ -506,21 +463,25 @@ function PlaylistsContent() {
                                   <Icon name="list-plus" className="w-4 h-4 text-emerald-400" />
                                   Add to queue
                                 </button>
-                                <button
-                                  onClick={() => { setShowImportModal(true); setShowDropdown(false); }}
-                                  className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
-                                >
-                                  <Icon name="plus" className="w-4 h-4 text-emerald-400" />
-                                  Import Tracks
-                                </button>
-                                <div className="h-px bg-white/5 my-1 mx-2" />
-                                <button
-                                  onClick={() => { setShowDeleteModal(true); setShowDropdown(false); }}
-                                  className="w-full px-4 py-3 text-left text-sm text-red-400 hover:bg-red-500/10 rounded-xl flex items-center gap-3 transition-colors font-semibold"
-                                >
-                                  <Icon name="trash" className="w-4 h-4 text-red-400" />
-                                  Delete
-                                </button>
+                                {savedId !== null && (
+                                  <>
+                                    <button
+                                      onClick={() => { setShowImportModal(true); setShowDropdown(false); }}
+                                      className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
+                                    >
+                                      <Icon name="plus" className="w-4 h-4 text-emerald-400" />
+                                      Import Tracks
+                                    </button>
+                                    <div className="h-px bg-white/5 my-1 mx-2" />
+                                    <button
+                                      onClick={() => { setShowDeleteModal(true); setShowDropdown(false); }}
+                                      className="w-full px-4 py-3 text-left text-sm text-red-400 hover:bg-red-500/10 rounded-xl flex items-center gap-3 transition-colors font-semibold"
+                                    >
+                                      <Icon name="trash" className="w-4 h-4 text-red-400" />
+                                      Delete
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             </div>
                           </>
@@ -533,7 +494,7 @@ function PlaylistsContent() {
 
               {/* Main Content Area */}
               <div className="p-4 md:p-6 lg:p-8 pb-24 md:pb-32 lg:pb-32">
-                {!selectedPlaylist && (
+                {!detailView && (
                   <div className="relative flex items-center bg-black/60 p-1 rounded-full w-fit mb-6 ring-1 ring-white/10 shadow-inner">
                     <div
                       className={`absolute inset-y-1 w-[120px] bg-emerald-500 rounded-full transition-all duration-300 ease-out shadow-lg ${activeTab === 'server' ? 'translate-x-[120px]' : 'translate-x-0'}`}
@@ -574,9 +535,11 @@ function PlaylistsContent() {
                             <button onMouseDown={blurAfterClick} onClick={() => handlePlay(t, 'queue', i)} className="p-2 rounded-full hover:bg-white/10 text-zinc-300 transition focus:outline-none" title="Add to Queue">
                               {feedbackId === `${t.id}-queue` ? <Icon name="check-circle" className="w-4 h-4 text-emerald-400" /> : <Icon name="list-plus" className="w-4 h-4" />}
                             </button>
-                            <button onMouseDown={blurAfterClick} onClick={(e) => handleRemoveTrack(t.id, e)} className="p-2 rounded-full hover:bg-red-500/20 hover:text-red-400 text-zinc-500 transition focus:outline-none" title="Remove from Playlist">
-                              <Icon name="x" className="w-4 h-4" />
-                            </button>
+                            {savedId !== null && (
+                              <button onMouseDown={blurAfterClick} onClick={(e) => handleRemoveTrack(t.id, e)} className="p-2 rounded-full hover:bg-red-500/20 hover:text-red-400 text-zinc-500 transition focus:outline-none" title="Remove from Playlist">
+                                <Icon name="x" className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
 
                           <div className="text-xs text-zinc-500 font-medium tabular-nums w-12 text-right">
@@ -590,15 +553,12 @@ function PlaylistsContent() {
                       </div>
                     )}
                   </div>
-                ) : (
+                ) : detailView ? null : (
                   <>
                     {displayedPlaylists.length > 0 ? (
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                         {displayedPlaylists.map((p) => (
-                          <div key={p.id} onClick={() => {
-                            setSelectedPlaylist({ id: p.id, name: p.name, playlist_type: p.playlist_type, tracks: [] });
-                            loadPlaylist(p.id);
-                          }} className="group rounded-2xl bg-white/5 p-5 ring-1 ring-white/5 transition hover:bg-white/10 hover:ring-emerald-500/30 cursor-pointer">
+                          <Link key={p.id} href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`} className="group rounded-2xl bg-white/5 p-5 ring-1 ring-white/5 transition hover:bg-white/10 hover:ring-emerald-500/30 cursor-pointer">
                             <div className="w-14 h-14 rounded-xl bg-black/40 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform text-emerald-400 overflow-hidden relative shadow-inner shrink-0">
                               {p.top_artworks && p.top_artworks.length > 0 ? (
                                 <div className={`w-full h-full ${p.top_artworks.length === 1 ? 'block' : 'grid grid-cols-2 grid-rows-2'}`}>
@@ -629,7 +589,7 @@ function PlaylistsContent() {
                             <p className="text-sm font-medium text-zinc-400 mt-1 uppercase tracking-wider text-xs">
                               {p.track_count || 0} tracks • {p.playlist_type}
                             </p>
-                          </div>
+                          </Link>
                         ))}
                       </div>
                     ) : (

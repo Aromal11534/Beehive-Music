@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
-import { usePlayer } from '@/context/PlayerContext';
+import { usePlayer, usePlaybackPosition } from '@/context/PlayerContext';
 import { FallbackImage } from '@/components/FallbackImage';
 import { Icon } from '@/components/icons';
 import { useGuilds } from '@/context/GuildContext';
@@ -22,18 +22,114 @@ function isDuplicateError(error: unknown) {
   return error instanceof ApiError && (error.status === 409 || error.status === 400);
 }
 
+function formatTime(ms: number) {
+  const s = Math.floor(Math.max(0, ms) / 1000);
+  const m = Math.floor(s / 60);
+  return `${m}:${(s % 60).toString().padStart(2, '0')}`;
+}
+
+function PlaybackScrubber({
+  duration,
+  trackKey,
+  controlsDisabled,
+  connectionError,
+}: {
+  duration: number;
+  trackKey: string;
+  controlsDisabled: boolean;
+  connectionError: string | null;
+}) {
+  const { isDraggingRef, commitSeek } = usePlayer();
+  const livePosition = usePlaybackPosition();
+  const [localSeek, setLocalSeek] = useState<{ trackKey: string; value: number } | null>(null);
+  const latestDragValueRef = useRef<number | null>(null);
+
+  const isDraggingThisTrack = localSeek?.trackKey === trackKey;
+  const displayPosition = isDraggingThisTrack ? localSeek.value : livePosition;
+  const progress = duration > 0 ? Math.min(Math.max((displayPosition / duration) * 100, 0), 100) : 0;
+
+  const finishSeek = useCallback(async (value: number) => {
+    const target = Math.max(0, Math.min(value, duration));
+    latestDragValueRef.current = null;
+    setLocalSeek(null);
+    if (!(await commitSeek(target))) {
+      toast.error(connectionError || 'Live player controls are disconnected.', { id: 'player-connection-error' });
+    }
+  }, [commitSeek, connectionError, duration]);
+
+  return (
+    <div className="flex items-center gap-3 text-xs text-zinc-400 font-medium">
+      <span className="w-10 text-right tabular-nums">{formatTime(displayPosition)}</span>
+      <div className="group relative h-1.5 flex-1 rounded-full bg-zinc-800 flex items-center cursor-pointer">
+        <div
+          className="absolute inset-y-0 left-0 rounded-full bg-amber-400 group-hover:bg-amber-300 transition-colors pointer-events-none"
+          style={{ width: `${progress}%` }}
+        />
+        <div
+          className={`absolute h-3.5 w-3.5 -ml-1.75 rounded-full bg-white shadow-lg pointer-events-none transition-[opacity,transform] duration-150 ${isDraggingThisTrack ? 'opacity-100 scale-110' : 'opacity-0 group-hover:opacity-100'}`}
+          style={{ left: `${progress}%` }}
+        />
+        <input
+          type="range"
+          min="0"
+          max={duration}
+          value={Math.min(displayPosition, duration)}
+          disabled={controlsDisabled || duration <= 0}
+          onPointerDown={(e) => {
+            isDraggingRef.current = true;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch { /* ignore unsupported capture */ }
+            const val = Number(e.currentTarget.value);
+            latestDragValueRef.current = val;
+            setLocalSeek({ trackKey, value: val });
+          }}
+          onPointerUp={(e) => {
+            if (!isDraggingRef.current) return;
+            const val = latestDragValueRef.current ?? Number((e.target as HTMLInputElement).value);
+            void finishSeek(val);
+          }}
+          onPointerCancel={(e) => {
+            if (!isDraggingRef.current) return;
+            const val = latestDragValueRef.current ?? Number((e.target as HTMLInputElement).value);
+            void finishSeek(val);
+          }}
+          onChange={(e) => {
+            const val = Number(e.target.value);
+            latestDragValueRef.current = val;
+            setLocalSeek({ trackKey, value: val });
+          }}
+          onKeyUp={(e) => {
+            if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+              void finishSeek(Number(e.currentTarget.value));
+            }
+          }}
+          className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+        />
+      </div>
+      <span className="w-10 tabular-nums">{formatTime(duration)}</span>
+    </div>
+  );
+}
+
 export function GlobalPlayer() {
-  const { state, localPosition, connectionStatus, connectionError, isDraggingRef, sendCommand, commitSeek, handleVolumeChange } = usePlayer();
+  const { state, connectionStatus, connectionError, sendCommand, handleVolumeChange } = usePlayer();
   const { guilds, selectedGuild } = useGuilds();
 
   const [showPlaylistMenu, setShowPlaylistMenu] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
-  const [localSeek, setLocalSeek] = useState<{ trackKey: string; value: number } | null>(null);
+  const [localVolume, setLocalVolume] = useState<number | null>(null);
+  const volumeThrottleRef = useRef<number>(0);
+  const pendingVolumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestVolumeRef = useRef<number | null>(null);
 
   useEffect(() => {
     api.get<PlaylistSummary[]>('/playlists').then((data) => {
       setPlaylists(Array.isArray(data) ? data : []);
     }).catch(() => { });
+    return () => {
+      if (pendingVolumeTimerRef.current) clearTimeout(pendingVolumeTimerRef.current);
+    };
   }, []);
 
   const track = state?.current_track;
@@ -41,15 +137,7 @@ export function GlobalPlayer() {
   const currentAuthor = getTrackAuthor(track);
   const duration = track?.duration_ms || track?.duration || 0;
   const trackKey = `${selectedGuild || ''}:${track?.queue_id || track?.identifier || track?.track_identifier || track?.track_url || ''}`;
-  const displayPosition = localSeek?.trackKey === trackKey ? localSeek.value : localPosition;
-  const progress = duration ? Math.min((displayPosition / duration) * 100, 100) : 0;
   const selectedGuildName = guilds.find((g) => g.guild?.discord_guild_id === selectedGuild)?.guild?.name || 'Select Server';
-
-  const formatTime = (ms: number) => {
-    const s = Math.floor(ms / 1000);
-    const m = Math.floor(s / 60);
-    return `${m}:${(s % 60).toString().padStart(2, '0')}`;
-  };
 
   const showActionFeedback = (msg: string) => {
     toast.success(msg);
@@ -102,22 +190,13 @@ export function GlobalPlayer() {
     }
   };
 
-  const currentVolume = state?.volume ?? 100;
+  const serverVolume = state?.volume ?? 100;
+  const currentVolume = localVolume ?? serverVolume;
   const controlsDisabled = connectionStatus !== 'connected';
 
   const runCommand = async (action: string, value?: string | number | boolean | Record<string, unknown>) => {
     if (!(await sendCommand(action, value))) {
       toast.error(connectionError || 'Live player controls are disconnected.', { id: 'player-connection-error' });
-    }
-  };
-
-  const finishSeek = async (value: number) => {
-    setLocalSeek({ trackKey, value });
-    if (!(await commitSeek(value))) {
-      toast.error(connectionError || 'Live player controls are disconnected.', { id: 'player-connection-error' });
-      setLocalSeek(null);
-    } else {
-      setTimeout(() => setLocalSeek(null), 400);
     }
   };
 
@@ -127,10 +206,42 @@ export function GlobalPlayer() {
     }
   };
 
+  const scheduleVolumeSync = (vol: number, immediate = false) => {
+    latestVolumeRef.current = vol;
+    setLocalVolume(vol);
+    if (pendingVolumeTimerRef.current) {
+      clearTimeout(pendingVolumeTimerRef.current);
+      pendingVolumeTimerRef.current = null;
+    }
+
+    const now = performance.now();
+    if (immediate || now - volumeThrottleRef.current >= 120) {
+      volumeThrottleRef.current = now;
+      void updateVolume(vol).finally(() => {
+        if (latestVolumeRef.current === vol) {
+          setLocalVolume(null);
+        }
+      });
+      return;
+    }
+
+    pendingVolumeTimerRef.current = setTimeout(() => {
+      pendingVolumeTimerRef.current = null;
+      const latest = latestVolumeRef.current;
+      if (latest === null) return;
+      volumeThrottleRef.current = performance.now();
+      void updateVolume(latest).finally(() => {
+        if (latestVolumeRef.current === latest) {
+          setLocalVolume(null);
+        }
+      });
+    }, 120);
+  };
+
   if (!selectedGuild) return null;
 
   return (
-    <footer className="fixed bottom-0 left-0 right-0 z-50 shrink-0 border-t border-white/10 bg-black/95 px-4 py-3 backdrop-blur-xl lg:left-64 transition-all duration-300">
+    <footer className="fixed bottom-0 left-0 right-0 z-50 shrink-0 border-t border-white/10 bg-black/95 px-4 py-3 backdrop-blur-xl transition-all duration-300">
       <div className="grid items-center gap-4 lg:grid-cols-[minmax(0,280px)_minmax(320px,1fr)_minmax(0,280px)]">
         {/* Left: Track Info */}
         <div className="flex min-w-0 items-center gap-3">
@@ -175,44 +286,12 @@ export function GlobalPlayer() {
             </button>
           </div>
 
-          <div className="flex items-center gap-3 text-xs text-zinc-400 font-medium">
-            <span className="w-10 text-right tabular-nums">{formatTime(displayPosition)}</span>
-            <div className="group relative h-1.5 flex-1 rounded-full bg-zinc-800 flex items-center cursor-pointer">
-              <div
-                className="absolute inset-y-0 left-0 rounded-full bg-amber-400 group-hover:bg-amber-300 transition-colors pointer-events-none"
-                style={{ width: `${progress}%` }}
-              />
-              <div
-                className={`absolute h-3.5 w-3.5 -ml-1.75 rounded-full bg-white shadow-lg pointer-events-none transition-all duration-150 ${localSeek || isDraggingRef.current ? 'opacity-100 scale-110' : 'opacity-0 group-hover:opacity-100'}`}
-                style={{ left: `${progress}%` }}
-              />
-              <input
-                type="range"
-                min="0"
-                max={duration}
-                value={displayPosition}
-                disabled={controlsDisabled || duration <= 0}
-                onPointerDown={() => {
-                  isDraggingRef.current = true;
-                  setLocalSeek({ trackKey, value: displayPosition });
-                }}
-                onPointerUp={(e) => {
-                  void finishSeek(Number((e.target as HTMLInputElement).value));
-                }}
-                onPointerCancel={(e) => {
-                  void finishSeek(Number((e.target as HTMLInputElement).value));
-                }}
-                onChange={(e) => setLocalSeek({ trackKey, value: Number(e.target.value) })}
-                onKeyUp={(e) => {
-                  if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
-                    void finishSeek(Number(e.currentTarget.value));
-                  }
-                }}
-                className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
-              />
-            </div>
-            <span className="w-10 tabular-nums">{formatTime(duration)}</span>
-          </div>
+          <PlaybackScrubber
+            duration={duration}
+            trackKey={trackKey}
+            controlsDisabled={controlsDisabled}
+            connectionError={connectionError}
+          />
         </div>
 
         {/* Right: Volume & Extras */}
@@ -221,7 +300,7 @@ export function GlobalPlayer() {
             <button
               onClick={() => {
                 const newVol = currentVolume === 0 ? 100 : 0;
-                void updateVolume(newVol);
+                scheduleVolumeSync(newVol, true);
               }}
               disabled={controlsDisabled}
               className="text-zinc-400 transition hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
@@ -237,8 +316,13 @@ export function GlobalPlayer() {
                 value={currentVolume}
                 disabled={controlsDisabled}
                 onChange={(e) => {
-                  const vol = Number(e.target.value);
-                  void updateVolume(vol);
+                  scheduleVolumeSync(Number(e.target.value));
+                }}
+                onPointerUp={(e) => {
+                  scheduleVolumeSync(Number((e.target as HTMLInputElement).value), true);
+                }}
+                onPointerCancel={(e) => {
+                  scheduleVolumeSync(Number((e.target as HTMLInputElement).value), true);
                 }}
                 className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
               />

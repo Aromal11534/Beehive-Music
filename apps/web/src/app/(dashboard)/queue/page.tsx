@@ -17,7 +17,6 @@ import {
   DragEndEvent,
 } from '@dnd-kit/core';
 import {
-  arrayMove,
   SortableContext,
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
@@ -132,7 +131,7 @@ function SortableQueueItem({
 
 export default function QueuePage() {
   const { state, sendCommand, connectionError } = usePlayer();
-  const [optimisticQueue, setOptimisticQueue] = useState<PlayerTrack[]>([]);
+  const queue = Array.isArray(state?.queue) ? state.queue : [];
 
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [showPlaylistMenu, setShowPlaylistMenu] = useState(false);
@@ -144,46 +143,35 @@ export default function QueuePage() {
     }).catch(() => { });
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    Promise.resolve().then(() => {
-      if (!cancelled) {
-        setOptimisticQueue(Array.isArray(state?.queue) ? state.queue : []);
-      }
-    });
-    return () => { cancelled = true; };
-  }, [state?.queue]);
-
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
   const handleDragEnd = async (event: DragEndEvent) => {
-      const { active, over } = event;
-    if (active.id !== over?.id && over) {
-      const oldIndex = optimisticQueue.findIndex((item, i) => getQueueItemId(item, i) === active.id);
-      const newIndex = optimisticQueue.findIndex((item, i) => getQueueItemId(item, i) === over.id);
-      if (oldIndex === -1 || newIndex === -1) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const from = queue.findIndex((item, i) => getQueueItemId(item, i) === active.id);
+    const to = queue.findIndex((item, i) => getQueueItemId(item, i) === over.id);
+    if (from === -1 || to === -1) return;
 
-      if (await sendCommand('move', { from: oldIndex, to: newIndex })) {
-        setOptimisticQueue((q) => arrayMove(q, oldIndex, newIndex));
-      } else {
-        toast.error(connectionError || 'The queue move was rejected.');
-      }
+    if (!(await sendCommand('move', {
+      from, to,
+      queue_id: queue[from].queue_id ?? undefined,
+      target_queue_id: queue[to].queue_id ?? undefined,
+    }))) {
+      toast.error(connectionError || 'The queue move was rejected.');
     }
   };
 
   const handleRemove = async (index: number) => {
-    if (await sendCommand('remove', { index })) {
-      setOptimisticQueue((q) => q.filter((_, i) => i !== index));
-    } else {
+    if (!(await sendCommand('remove', { index, queue_id: queue[index].queue_id ?? undefined }))) {
       toast.error(connectionError || 'The queue item could not be removed.');
     }
   };
 
   const handlePlayNow = async (index: number) => {
-    if (!(await sendCommand('jump', { index }))) {
+    if (!(await sendCommand('jump', { index, queue_id: queue[index].queue_id ?? undefined }))) {
       toast.error(connectionError || 'The selected queue item could not be played.');
     }
   };
@@ -251,7 +239,7 @@ export default function QueuePage() {
     <div className="space-y-6 animate-slide-up relative pb-20">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-semibold text-zinc-100 tracking-tight">Queue</h1>
-        {optimisticQueue.length > 0 && (
+        {queue.length > 0 && (
           <button
             onClick={() => void handleClearQueue()}
             className="text-xs font-semibold text-red-400 hover:text-red-300 bg-red-400/10 hover:bg-red-400/20 px-3 py-1.5 rounded transition flex items-center gap-1.5"
@@ -262,7 +250,7 @@ export default function QueuePage() {
         )}
       </div>
 
-      {!track && optimisticQueue.length === 0 ? (
+      {!track && queue.length === 0 ? (
         <div className="glass-card p-16 text-center">
           <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-zinc-800 text-zinc-400">
             <Icon name="queue" className="h-8 w-8" />
@@ -299,14 +287,14 @@ export default function QueuePage() {
             </div>
           )}
 
-          {optimisticQueue.length > 0 && (
+          {queue.length > 0 && (
             <div className="glass-card p-4">
-              <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-4">{optimisticQueue.length} Tracks in Queue</p>
+              <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-4">{queue.length} Tracks in Queue</p>
 
               <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-                  <SortableContext items={optimisticQueue.map((item, i) => getQueueItemId(item, i))} strategy={verticalListSortingStrategy}>
+                <SortableContext items={queue.map(getQueueItemId)} strategy={verticalListSortingStrategy}>
                   <div className="space-y-2">
-                    {optimisticQueue.map((item, index) => (
+                    {queue.map((item, index) => (
                       <SortableQueueItem
                         key={getQueueItemId(item, index)}
                         itemId={getQueueItemId(item, index)}

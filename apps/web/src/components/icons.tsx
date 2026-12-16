@@ -38,7 +38,8 @@ export type IconName =
   | 'x'
   | 'plus'
   | 'list-plus'
-  | 'refresh-cw';
+  | 'refresh-cw'
+  | 'log-out';
 
 const paths: Record<IconName, ReactElement> = {
   admin: <path d="M12 3l7 3v5c0 4.5-2.9 8.7-7 10-4.1-1.3-7-5.5-7-10V6l7-3z M9.5 12l1.8 1.8 3.7-4" />,
@@ -52,6 +53,13 @@ const paths: Record<IconName, ReactElement> = {
   library: <path d="M5 5h3v14H5zM10.5 5h3v14h-3zM16 6l3 12" />,
   loader: <path d="M21 12a9 9 0 1 1-6.219-8.56" />,
   lock: <path d="M7 11V8a5 5 0 0 1 10 0v3M6 11h12v9H6z" />,
+  'log-out': (
+    <>
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <polyline points="16 17 21 12 16 7" />
+      <line x1="21" y1="12" x2="9" y2="12" />
+    </>
+  ),
   'more-horizontal': <><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></>,
   music: <path d="M9 18V6l10-2v12M9 18a3 3 0 1 1-3-3 3 3 0 0 1 3 3zM19 16a3 3 0 1 1-3-3 3 3 0 0 1 3 3z" />,
   pause: <path d="M9 6v12M15 6v12" />,

@@ -7,9 +7,10 @@ from app.api.v1.endpoints import guilds as guild_endpoints
 from app.api.v1.endpoints import history as history_endpoints
 from app.api.v1.deps import require_guild_access_by_id
 from app.core.exceptions import AuthorizationError, NotFoundError
-from app.models.guild import DiscordGuild, UserGuildAccess
+from app.models.guild import DiscordGuild, ServerSettings, UserGuildAccess
 from app.models.user import User
 from app.schemas.guild import ServerSettingsUpdate
+from app.services.guild_service import GuildService
 
 
 class _ScalarResult:
@@ -36,6 +37,19 @@ def _user(*, is_admin: bool = False) -> User:
 
 def _guild() -> DiscordGuild:
     return DiscordGuild(id=11, discord_guild_id="123456789", name="Test Guild")
+
+
+@pytest.mark.asyncio
+async def test_settings_patch_can_clear_a_duration_limit(monkeypatch):
+    settings = ServerSettings(guild_id=11, max_song_duration=90, default_volume=60)
+    service = GuildService(AsyncMock())
+    monkeypatch.setattr(service, "get_settings", AsyncMock(return_value=settings))
+    patch = ServerSettingsUpdate(max_song_duration=None)
+
+    await service.update_settings(11, **patch.model_dump(exclude_unset=True))
+
+    assert settings.max_song_duration is None
+    assert settings.default_volume == 60
 
 
 @pytest.mark.asyncio

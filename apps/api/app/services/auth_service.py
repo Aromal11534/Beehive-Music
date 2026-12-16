@@ -271,6 +271,25 @@ class AuthService:
         await self.logout_all(user.id)
         await redis_client.delete(f"password_reset:{token}")
 
+    async def _unique_discord_username(
+        self,
+        username: str,
+        exclude_user_id: int | None = None,
+    ) -> str:
+        """Return a unique username truncated cleanly to fit the column."""
+        base_username = (username or "discord_user")[:56]
+        candidate = base_username
+        counter = 1
+        while True:
+            query = select(User).where(User.username == candidate)
+            if exclude_user_id is not None:
+                query = query.where(User.id != exclude_user_id)
+            existing = await self.db.execute(query)
+            if not existing.scalar_one_or_none():
+                return candidate
+            candidate = f"{base_username}{counter}"
+            counter += 1
+
     async def login_with_discord(
         self,
         discord_id: str,
@@ -278,40 +297,41 @@ class AuthService:
         username: str,
         ip: str | None = None,
         user_agent: str | None = None,
+        display_name: str | None = None,
     ) -> tuple[dict, User]:
         """Authenticate or register user via Discord OAuth."""
         result = await self.db.execute(select(User).where(User.discord_id == discord_id))
         user = result.scalar_one_or_none()
+        resolved_display_name = (display_name or username)[:128]
+        admin_ids = get_settings().admin_discord_id_set
+        resolved_is_admin = bool(admin_ids and discord_id in admin_ids)
 
         if not user:
             from app.core.security import hash_password
 
-            # Ensure unique username
-            base_username = username[:56]
-            candidate = base_username
-            counter = 1
-            while True:
-                existing = await self.db.execute(select(User).where(User.username == candidate))
-                if not existing.scalar_one_or_none():
-                    break
-                candidate = f"{base_username}{counter}"
-                counter += 1
-
+            candidate = await self._unique_discord_username(username)
             random_password = secrets.token_urlsafe(32)
             user = User(
                 username=candidate,
                 email=email,
-                display_name=username,
+                display_name=resolved_display_name,
                 password_hash=hash_password(random_password),
                 discord_id=discord_id,
-                is_admin=False,
+                is_admin=resolved_is_admin,
             )
             self.db.add(user)
             await self.db.flush()
-        elif email and user.email != email:
-            # This email was verified by Discord, but it is never used to select
-            # or link an account.
-            user.email = email
+        else:
+            if email and user.email != email:
+                # This email was verified by Discord, but it is never used to select
+                # or link an account.
+                user.email = email
+            if user.display_name != resolved_display_name:
+                user.display_name = resolved_display_name
+            if username and user.username != username:
+                user.username = await self._unique_discord_username(username, exclude_user_id=user.id)
+            if admin_ids and user.is_admin != resolved_is_admin:
+                user.is_admin = resolved_is_admin
 
         if not user.is_active:
             raise AuthenticationError("Account is deactivated")

@@ -9,10 +9,11 @@ type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 
 interface PlayerContextType {
   state: PlayerState | null;
-  localPosition: number;
   connectionStatus: ConnectionStatus;
   connectionError: string | null;
   isDraggingRef: React.MutableRefObject<boolean>;
+  getInterpolatedPosition: () => number;
+  subscribePosition: (listener: (positionMs: number) => void) => () => void;
   sendCommand: (action: string, value?: string | number | boolean | Record<string, unknown>) => Promise<boolean>;
   commitSeek: (value: number) => Promise<boolean>;
   handleVolumeChange: (vol: number) => Promise<boolean>;
@@ -48,7 +49,6 @@ function isCommandResult(value: unknown): value is CommandResult {
 
 export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [playerState, setPlayerState] = useState<PlayerState | null>(null);
-  const [localPositionState, setLocalPosition] = useState(0);
   const [connection, setConnection] = useState<ConnectionState>({
     guildId: null,
     status: 'disconnected',
@@ -56,16 +56,23 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   });
   const { selectedGuild } = useGuilds();
   const wsRef = useRef<WebSocket | null>(null);
+  const stateRef = useRef<PlayerState | null>(null);
   const positionRef = useRef(0);
   const lastUpdateRef = useRef(0);
-  const animFrameRef = useRef<number>(0);
   const isDraggingRef = useRef(false);
+  const seekHoldRef = useRef<{ targetMs: number; expiresAt: number } | null>(null);
+  const pauseSequenceRef = useRef(0);
+  const positionListenersRef = useRef(new Set<(positionMs: number) => void>());
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptRef = useRef(0);
   const pendingCommandsRef = useRef(new Map<string, PendingCommand>());
 
   const state = playerState?.guild_id === selectedGuild ? playerState : null;
-  const localPosition = state ? localPositionState : 0;
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
   const connectionStatus: ConnectionStatus = !selectedGuild
     ? 'disconnected'
     : connection.guildId === selectedGuild
@@ -73,19 +80,32 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       : 'connecting';
   const connectionError = connection.guildId === selectedGuild ? connection.error : null;
 
-  useEffect(() => {
-    const tick = () => {
-      if (state?.is_playing && !state.is_paused && !isDraggingRef.current) {
-        const elapsed = performance.now() - lastUpdateRef.current;
-        const interpolated = positionRef.current + elapsed;
-        const duration = state.current_track?.duration_ms || state.current_track?.duration || 0;
-        setLocalPosition(Math.min(interpolated, duration));
-      }
-      animFrameRef.current = requestAnimationFrame(tick);
+  const getInterpolatedPosition = useCallback(() => {
+    const current = stateRef.current;
+    if (!current) return 0;
+    const duration = current.current_track?.duration_ms || current.current_track?.duration || 0;
+    if (current.is_playing && !current.is_paused && !isDraggingRef.current) {
+      const elapsed = performance.now() - lastUpdateRef.current;
+      const interpolated = positionRef.current + elapsed;
+      return duration > 0 ? Math.min(interpolated, duration) : interpolated;
+    }
+    return duration > 0 ? Math.min(positionRef.current, duration) : positionRef.current;
+  }, []);
+
+  const notifyPositionListeners = useCallback((pos?: number) => {
+    const nextPos = pos ?? getInterpolatedPosition();
+    for (const listener of positionListenersRef.current) {
+      listener(nextPos);
+    }
+  }, [getInterpolatedPosition]);
+
+  const subscribePosition = useCallback((listener: (positionMs: number) => void) => {
+    positionListenersRef.current.add(listener);
+    listener(getInterpolatedPosition());
+    return () => {
+      positionListenersRef.current.delete(listener);
     };
-    animFrameRef.current = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(animFrameRef.current);
-  }, [state]);
+  }, [getInterpolatedPosition]);
 
   useEffect(() => {
     if (!selectedGuild) return;
@@ -94,7 +114,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     let unauthorizedRefreshAttempted = false;
     reconnectAttemptRef.current = 0;
     positionRef.current = 0;
+    lastUpdateRef.current = performance.now();
     isDraggingRef.current = false;
+    seekHoldRef.current = null;
 
     const clearPendingCommands = () => {
       for (const pending of pendingCommandsRef.current.values()) {
@@ -106,10 +128,41 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const applyState = (data: PlayerState) => {
       if (!active || data.guild_id !== selectedGuild) return;
-      setPlayerState(data);
-      positionRef.current = data.position_ms || 0;
+
+      const prevTrack = stateRef.current?.current_track;
+      const nextTrack = data.current_track;
+      const prevKey = prevTrack
+        ? (prevTrack.queue_id || prevTrack.track_identifier || prevTrack.identifier || prevTrack.track_url || prevTrack.url || prevTrack.track_title || prevTrack.title || '')
+        : '';
+      const nextKey = nextTrack
+        ? (nextTrack.queue_id || nextTrack.track_identifier || nextTrack.identifier || nextTrack.track_url || nextTrack.url || nextTrack.track_title || nextTrack.title || '')
+        : '';
+      if (prevKey !== nextKey) {
+        seekHoldRef.current = null;
+      }
+
+      let effectivePos = data.position_ms || 0;
+      const seekHold = seekHoldRef.current;
+      if (seekHold) {
+        const now = performance.now();
+        if (now < seekHold.expiresAt && Math.abs(effectivePos - seekHold.targetMs) > 2500) {
+          effectivePos = seekHold.targetMs;
+        } else {
+          seekHoldRef.current = null;
+        }
+      }
+
+      const normalizedData = effectivePos === (data.position_ms || 0)
+        ? data
+        : { ...data, position_ms: effectivePos };
+
+      stateRef.current = normalizedData;
+      setPlayerState(normalizedData);
+      positionRef.current = effectivePos;
       lastUpdateRef.current = performance.now();
-      if (!isDraggingRef.current) setLocalPosition(data.position_ms || 0);
+      if (!isDraggingRef.current) {
+        notifyPositionListeners(effectivePos);
+      }
     };
 
     const scheduleReconnect = (connect: () => void) => {
@@ -150,11 +203,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           const data: unknown = JSON.parse(event.data);
           if (isCommandResult(data)) {
             const pending = pendingCommandsRef.current.get(data.request_id);
-            if (pending) {
-              clearTimeout(pending.timeout);
-              pendingCommandsRef.current.delete(data.request_id);
-              pending.resolve(data.ok);
-            }
+            if (!pending) return;
+            clearTimeout(pending.timeout);
+            pendingCommandsRef.current.delete(data.request_id);
+            pending.resolve(data.ok);
             setConnection({
               guildId: selectedGuild,
               status: 'connected',
@@ -223,9 +275,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       ws?.close();
       clearPendingCommands();
     };
-  }, [selectedGuild]);
+  }, [selectedGuild, notifyPositionListeners]);
 
-  const sendCommand = useCallback((
+  const sendRawCommand = useCallback((
     action: string,
     value?: string | number | boolean | Record<string, unknown>
   ): Promise<boolean> => {
@@ -234,7 +286,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       return Promise.resolve(false);
     }
 
-    const requestId = window.crypto.randomUUID();
+    const requestId = typeof window !== 'undefined' && typeof window.crypto?.randomUUID === 'function'
+      ? window.crypto.randomUUID()
+      : (() => {
+          const bytes = new Uint8Array(16);
+          if (typeof window !== 'undefined' && typeof window.crypto?.getRandomValues === 'function') {
+            window.crypto.getRandomValues(bytes);
+          } else {
+            for (let i = 0; i < 16; i += 1) {
+              bytes[i] = Math.floor(Math.random() * 256);
+            }
+          }
+          bytes[6] = (bytes[6] & 0x0f) | 0x40;
+          bytes[8] = (bytes[8] & 0x3f) | 0x80;
+          const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+          return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        })();
     const payload = typeof value === 'object' && value !== null && !Array.isArray(value)
       ? { action, ...value, request_id: requestId }
       : value !== undefined
@@ -263,25 +330,78 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     });
   }, [selectedGuild]);
 
+  const sendCommand = useCallback(async (
+    action: string,
+    value?: string | number | boolean | Record<string, unknown>
+  ): Promise<boolean> => {
+    if (action === 'pause' || action === 'resume') {
+      const current = stateRef.current;
+      if (!current) return sendRawCommand(action, value);
+
+      const targetPaused = action === 'pause';
+      const seq = ++pauseSequenceRef.current;
+      const snapshotPos = getInterpolatedPosition();
+      const prevPlaying = current.is_playing;
+      const prevPaused = current.is_paused;
+
+      positionRef.current = snapshotPos;
+      lastUpdateRef.current = performance.now();
+      const optimisticState = {
+        ...current,
+        is_playing: !targetPaused,
+        is_paused: targetPaused,
+        position_ms: snapshotPos,
+      };
+      stateRef.current = optimisticState;
+      setPlayerState((prev) => (
+        prev && prev.guild_id === selectedGuild
+          ? { ...prev, is_playing: !targetPaused, is_paused: targetPaused, position_ms: snapshotPos }
+          : prev
+      ));
+      notifyPositionListeners(snapshotPos);
+
+      const ok = await sendRawCommand(action, value);
+      if (!ok && pauseSequenceRef.current === seq) {
+        setPlayerState((prev) => (
+          prev && prev.guild_id === selectedGuild
+            ? { ...prev, is_playing: prevPlaying, is_paused: prevPaused }
+            : prev
+        ));
+      }
+      return ok;
+    }
+
+    return sendRawCommand(action, value);
+  }, [selectedGuild, getInterpolatedPosition, notifyPositionListeners, sendRawCommand]);
+
   const commitSeek = useCallback(async (value: number) => {
     isDraggingRef.current = false;
     positionRef.current = value;
     lastUpdateRef.current = performance.now();
-    setLocalPosition(value);
-    const accepted = await sendCommand('seek', value);
-    return accepted;
-  }, [sendCommand]);
+    seekHoldRef.current = { targetMs: value, expiresAt: performance.now() + 2000 };
+    setPlayerState((prev) => (
+      prev && prev.guild_id === selectedGuild ? { ...prev, position_ms: value } : prev
+    ));
+    notifyPositionListeners(value);
 
-  const handleVolumeChange = useCallback((vol: number) => sendCommand('volume', vol), [sendCommand]);
+    const accepted = await sendRawCommand('seek', value);
+    if (!accepted) {
+      seekHoldRef.current = null;
+    }
+    return accepted;
+  }, [selectedGuild, notifyPositionListeners, sendRawCommand]);
+
+  const handleVolumeChange = useCallback((vol: number) => sendRawCommand('volume', vol), [sendRawCommand]);
 
   return (
     <PlayerContext.Provider
       value={{
         state,
-        localPosition,
         connectionStatus,
         connectionError,
         isDraggingRef,
+        getInterpolatedPosition,
+        subscribePosition,
         sendCommand,
         commitSeek,
         handleVolumeChange,
@@ -290,6 +410,40 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       {children}
     </PlayerContext.Provider>
   );
+}
+
+export function usePlaybackPosition(): number {
+  const { state, isDraggingRef, getInterpolatedPosition, subscribePosition } = usePlayer();
+  const [position, setPosition] = useState(() => getInterpolatedPosition());
+
+  useEffect(() => {
+    return subscribePosition((nextPos) => {
+      setPosition(nextPos);
+    });
+  }, [subscribePosition]);
+
+  useEffect(() => {
+    if (!state?.is_playing || state.is_paused) {
+      const rafId = requestAnimationFrame(() => {
+        setPosition(getInterpolatedPosition());
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    let rafId = 0;
+    let lastPaint = 0;
+    const tick = (now: number) => {
+      if (!isDraggingRef.current && now - lastPaint >= 100) {
+        lastPaint = now;
+        setPosition(getInterpolatedPosition());
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [state?.is_playing, state?.is_paused, state?.current_track?.duration_ms, state?.current_track?.duration, isDraggingRef, getInterpolatedPosition]);
+
+  return position;
 }
 
 export function usePlayer() {

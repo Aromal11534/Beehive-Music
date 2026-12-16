@@ -27,10 +27,10 @@ lavalink:
       rotation: true
       channelMix: true
       lowPass: true
-    bufferDurationMs: 3000
-    frameBufferDurationMs: 7000
+    bufferDurationMs: 400
+    frameBufferDurationMs: 2000
     youtubePlaylistLoadLimit: 100
-    playerUpdateInterval: 2
+    playerUpdateInterval: 1
     youtubeSearchEnabled: true
     soundcloudSearchEnabled: true
     gc-warnings: true
@@ -47,9 +47,14 @@ plugins:
       - ANDROID_VR
       - WEB
     oauth:
-      enabled: true
-      skipInitialization: false
-      # refreshToken: "${YOUTUBE_OAUTH_REFRESH_TOKEN:}"
+      enabled: false
+      # If enabling OAuth later with youtube-source >= 7e11ffa, configure per-client tokens:
+      # tv:
+      #   refreshToken: "${YOUTUBE_OAUTH_REFRESH_TOKEN:}"
+      #   skipInitialization: true
+      # vr:
+      #   refreshToken: "${YOUTUBE_VR_OAUTH_REFRESH_TOKEN:}"
+      #   skipInitialization: true
     remoteCipher:
       url: "http://yt-cipher:8001"
       password: "${YT_CIPHER_API_TOKEN:}"

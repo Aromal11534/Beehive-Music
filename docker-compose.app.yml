@@ -2,7 +2,7 @@
 # with: docker compose --env-file .env.server -f docker-compose.app.yml up -d
 services:
   yt-cipher:
-    image: ghcr.io/kikkia/yt-cipher@sha256:4c5ec381ff57336cfc24822d2b526a5ad7cd0171f61065a1bbc87bb736842449
+    image: ghcr.io/kikkia/yt-cipher@sha256:bef6d041063d0da879ddb8729ff7f66a3354e4d1eada6188613a0bb7ecd2e7ac
     container_name: beehive-yt-cipher
     restart: unless-stopped
     networks:
@@ -15,7 +15,7 @@ services:
     build:
       context: ./infra/lavalink
       dockerfile: Dockerfile
-    image: beehive-lavalink:4.2.2-youtube-1.18.2
+    image: beehive-lavalink:4.3.0-youtube-7e11ffa
     container_name: beehive-lavalink
     restart: unless-stopped
     networks:
@@ -24,8 +24,9 @@ services:
       - _JAVA_OPTIONS=-Xmx2G
       - SERVER_PORT=${LAVALINK_PORT:-2333}
       - LAVALINK_SERVER_PASSWORD=${LAVALINK_PASSWORD}
+      - YT_CIPHER_API_TOKEN=${YT_CIPHER_API_TOKEN}
     ports:
-      - "127.0.0.1:2333:2333"
+      - "127.0.0.1:2333:${LAVALINK_PORT:-2333}"
     volumes:
       - ./infra/lavalink/application.yml:/opt/Lavalink/application.yml:ro
     healthcheck:

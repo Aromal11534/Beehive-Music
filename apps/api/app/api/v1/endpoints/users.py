@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.api.v1.deps import get_current_user, get_admin_user
+from app.api.v1.endpoints.auth_discord import sync_discord_profile_from_bot
 from app.schemas.user import (
     AdminPasswordResetRequest,
     UserCreate,
@@ -21,8 +22,13 @@ router = APIRouter(prefix="/users", tags=["Users"])
 
 
 @router.get("/me", response_model=UserResponse)
-async def get_me(current_user: User = Depends(get_current_user)):
+async def get_me(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     """Get the current user's profile."""
+    if await sync_discord_profile_from_bot(current_user, db):
+        await db.flush()
     return UserResponse(
         **{c.name: getattr(current_user, c.name) for c in current_user.__table__.columns},
         mfa_enabled=current_user.mfa.is_enabled if current_user.mfa else False,
@@ -42,6 +48,19 @@ async def update_me(
         **{c.name: getattr(user, c.name) for c in user.__table__.columns},
         mfa_enabled=user.mfa.is_enabled if user.mfa else False,
     )
+
+
+@router.post("/me/clear-data")
+async def clear_my_data(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Clear the current user's personal playlists, favorites, and play history."""
+    counts = await UserService(db).clear_user_data(current_user.id)
+    return {
+        "message": "Your personal playlists, favorites, and play history have been cleared.",
+        "deleted_counts": counts,
+    }
 
 
 # ── Admin Endpoints ──────────────────────────────────────
@@ -95,6 +114,19 @@ async def get_user(
     )
 
 
+@router.post("/me/clear-data")
+async def clear_my_data(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Clear the current user's personal playlists, favorites, and play history."""
+    counts = await UserService(db).clear_user_data(current_user.id)
+    return {
+        "message": "Your personal playlists, favorites, and play history have been cleared.",
+        "deleted_counts": counts,
+    }
+
+
 @router.patch("/{user_id}", response_model=UserResponse)
 async def update_user(
     user_id: int,
@@ -109,6 +141,19 @@ async def update_user(
         **{c.name: getattr(user, c.name) for c in user.__table__.columns},
         mfa_enabled=user.mfa.is_enabled if user.mfa else False,
     )
+
+
+@router.post("/me/clear-data")
+async def clear_my_data(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Clear the current user's personal playlists, favorites, and play history."""
+    counts = await UserService(db).clear_user_data(current_user.id)
+    return {
+        "message": "Your personal playlists, favorites, and play history have been cleared.",
+        "deleted_counts": counts,
+    }
 
 
 @router.delete("/{user_id}", response_model=MessageResponse)

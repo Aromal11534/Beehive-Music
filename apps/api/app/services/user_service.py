@@ -1,12 +1,16 @@
 """User management service."""
 
 from datetime import datetime, timezone
-from sqlalchemy import select, func, or_, update
+from sqlalchemy import delete, select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
 from app.core.security import hash_password, verify_password
-from app.core.exceptions import NotFoundError, ConflictError, AuthenticationError
+from app.core.exceptions import NotFoundError, ConflictError, AuthenticationError, AuthorizationError
+from app.models.favorite import Favorite
+from app.models.history import PlayHistory
+from app.models.playlist import Playlist, PlaylistTrack
 from app.models.user import User, UserMfa, UserSession
 from app.schemas.user import UserCreate, UserUpdate, UserProfileUpdate
 
@@ -16,6 +20,9 @@ class UserService:
         self.db = db
 
     async def create_user(self, data: UserCreate) -> User:
+        if get_settings().admin_discord_id_set and data.is_admin:
+            raise AuthorizationError("Admin role is enforced by ADMIN_DISCORD_IDS in .env")
+
         # Check uniqueness
         existing = await self.db.execute(select(User).where(User.username == data.username))
         if existing.scalar_one_or_none():
@@ -77,6 +84,11 @@ class UserService:
     async def update_user(self, user_id: int, data: UserUpdate) -> User:
         user = await self.get_user(user_id)
         update_data = data.model_dump(exclude_unset=True)
+        admin_ids = get_settings().admin_discord_id_set
+        if admin_ids and "is_admin" in update_data:
+            expected_admin = bool(user.discord_id and user.discord_id in admin_ids)
+            if bool(update_data["is_admin"]) != expected_admin:
+                raise AuthorizationError("Admin role is enforced by ADMIN_DISCORD_IDS in .env")
         for key, value in update_data.items():
             setattr(user, key, value)
         user.updated_at = datetime.now(timezone.utc)
@@ -141,3 +153,27 @@ class UserService:
         user.updated_at = datetime.now(timezone.utc)
         await self.db.flush()
         return user
+
+    async def clear_user_data(self, user_id: int) -> dict[str, int]:
+        """Delete personal playlists, favorites, and play history while preserving identity."""
+        user_playlist_ids = select(Playlist.id).where(Playlist.owner_user_id == user_id)
+
+        track_result = await self.db.execute(
+            delete(PlaylistTrack).where(PlaylistTrack.playlist_id.in_(user_playlist_ids))
+        )
+        playlist_result = await self.db.execute(
+            delete(Playlist).where(Playlist.owner_user_id == user_id)
+        )
+        favorite_result = await self.db.execute(
+            delete(Favorite).where(Favorite.user_id == user_id)
+        )
+        history_result = await self.db.execute(
+            delete(PlayHistory).where(PlayHistory.user_id == user_id)
+        )
+        await self.db.flush()
+        return {
+            "playlist_tracks": track_result.rowcount or 0,
+            "playlists": playlist_result.rowcount or 0,
+            "favorites": favorite_result.rowcount or 0,
+            "play_history": history_result.rowcount or 0,
+        }

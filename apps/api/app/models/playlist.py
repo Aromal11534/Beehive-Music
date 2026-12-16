@@ -26,7 +26,7 @@ class Playlist(Base):
     owner_user = relationship("User", back_populates="playlists", foreign_keys=[owner_user_id])
     owner_guild = relationship("DiscordGuild", back_populates="playlists", foreign_keys=[owner_guild_id])
     tracks = relationship("PlaylistTrack", back_populates="playlist", cascade="all, delete-orphan",
-                          order_by="PlaylistTrack.position")
+                          order_by=lambda: (PlaylistTrack.position, PlaylistTrack.id))
 
     def __repr__(self):
         return f"<Playlist(id={self.id}, name='{self.name}', type='{self.playlist_type}')>"

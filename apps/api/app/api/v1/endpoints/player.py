@@ -97,7 +97,13 @@ def _validated_web_command(payload: object) -> dict:
     except (ValueError, AttributeError) as exc:
         raise ValueError("Command request_id must be a UUID") from exc
 
-    def result(command: dict) -> dict:
+    def result(command: dict, *queue_id_fields: str) -> dict:
+        for field in queue_id_fields:
+            if field in payload:
+                entry_id = payload[field]
+                if not isinstance(entry_id, str) or not 1 <= len(entry_id) <= 128:
+                    raise ValueError(f"Invalid {field}")
+                command[field] = entry_id
         command["request_id"] = request_id
         return command
 
@@ -123,7 +129,7 @@ def _validated_web_command(payload: object) -> dict:
         index = payload.get("index")
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             raise ValueError("Queue index must be a non-negative integer")
-        return result({"action": action, "index": index})
+        return result({"action": action, "index": index}, "queue_id")
     if action == "move":
         from_index = payload.get("from")
         to_index = payload.get("to")
@@ -132,7 +138,7 @@ def _validated_web_command(payload: object) -> dict:
             for value in (from_index, to_index)
         ):
             raise ValueError("Queue indexes must be non-negative integers")
-        return result({"action": action, "from": from_index, "to": to_index})
+        return result({"action": action, "from": from_index, "to": to_index}, "queue_id", "target_queue_id")
     raise ValueError("Unsupported player command")
 
 
@@ -233,26 +239,12 @@ async def play_track(
         if server_settings and server_settings.max_song_duration
         else None
     )
-    if server_settings:
-        if server_settings.max_queue_size:
-            state_raw = await redis_client.get(f"player_state:{data.guild_id}")
-            existing_count = 0
-            if state_raw:
-                try:
-                    existing_count = len(json.loads(state_raw).get("queue") or [])
-                except (json.JSONDecodeError, TypeError):
-                    existing_count = 0
-            if existing_count + len(requested_tracks) > server_settings.max_queue_size:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Queue limit is {server_settings.max_queue_size} tracks.",
-                )
-        if server_settings.max_song_duration:
-            if any(track.duration and track.duration > max_song_duration_ms for track in requested_tracks):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="One or more tracks exceed this server's duration limit.",
-                )
+    # The bot enforces max_queue_size against the live queue when it executes the request.
+    if max_song_duration_ms and any(track.duration > max_song_duration_ms for track in requested_tracks):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="One or more tracks exceed this server's duration limit.",
+        )
 
     request_id = str(uuid.uuid4())
     result_key = f"play_result:{request_id}"
@@ -336,17 +328,15 @@ async def player_websocket(
 
     await ws_manager.connect(websocket, guild_id)
     
-    # Send current state immediately on connect
-    state_raw = await redis_client.get(f"player_state:{guild_id}")
-    if state_raw:
-        try:
-            raw = json.loads(state_raw)
-            normalized = normalize_bot_state(raw)
-            await websocket.send_text(json.dumps(normalized))
-        except Exception:
-            pass
-
     try:
+        state_raw = await redis_client.get(f"player_state:{guild_id}")
+        if state_raw:
+            try:
+                normalized = normalize_bot_state(json.loads(state_raw))
+                await websocket.send_text(json.dumps(normalized))
+            except (ValueError, TypeError, AttributeError):
+                logger.warning("Invalid cached player state for guild %s", guild_id)
+
         while True:
             raw_data = await websocket.receive_text()
             payload: object | None = None
