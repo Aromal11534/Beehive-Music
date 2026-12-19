@@ -6,12 +6,14 @@ import uuid
 from enum import Enum
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect, Query, status
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.database import async_session_factory, get_db
+from app.core.rate_limit import limiter
 from app.core.redis import redis_client
 from app.core.security import decode_access_token
 from app.api.v1.deps import get_current_user, require_guild_access_by_discord_id
@@ -125,6 +127,11 @@ def _validated_web_command(payload: object) -> dict:
         if value not in {"off", "track", "queue"}:
             raise ValueError("Invalid loop mode")
         return result({"action": action, "value": value})
+    if action == "preload_mode":
+        value = payload.get("value")
+        if not isinstance(value, bool):
+            raise ValueError("Preload mode must be a boolean")
+        return result({"action": action, "value": value})
     if action in {"remove", "jump"}:
         index = payload.get("index")
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
@@ -171,7 +178,9 @@ async def get_player_state(
 
 
 @router.post("/search")
+@limiter.limit("30/minute")
 async def search_tracks(
+    request: Request,
     data: SearchRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -215,7 +224,9 @@ async def search_tracks(
 
 
 @router.post("/play")
+@limiter.limit("30/minute")
 async def play_track(
+    request: Request,
     data: PlayRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -320,6 +331,13 @@ async def player_websocket(
 
     Requires JWT auth via query param: /player/ws/{guild_id}?token=<jwt>
     """
+    origin = websocket.headers.get("origin")
+    if isinstance(origin, str) and origin:
+        allowed_origins = set(get_settings().cors_origins_list)
+        if allowed_origins and origin not in allowed_origins:
+            await websocket.close(code=4403, reason="Forbidden origin")
+            return
+
     # Authenticate before accepting the connection
     user = await _authenticate_ws(token, guild_id)
     if not user:

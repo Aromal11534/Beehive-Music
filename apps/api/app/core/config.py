@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     # ── Redis ────────────────────────────────────────────
     redis_url: str = Field(default="redis://localhost:6379/0", alias="REDIS_URL")
 
+    # ── Lavalink ─────────────────────────────────────────
+    lavalink_host: str = Field(default="localhost", alias="LAVALINK_HOST")
+    lavalink_port: int = Field(default=2333, alias="LAVALINK_PORT")
+    lavalink_password: str = Field(default="youshallnotpass", alias="LAVALINK_PASSWORD")
+
     # ── JWT ──────────────────────────────────────────────
     jwt_secret_key: str = Field(default="change-me-in-production", alias="JWT_SECRET_KEY")
     jwt_refresh_secret_key: str = Field(default="change-me-refresh", alias="JWT_REFRESH_SECRET_KEY")
@@ -78,6 +83,11 @@ class Settings(BaseSettings):
     discord_client_secret: str | None = Field(default=None, alias="DISCORD_CLIENT_SECRET")
     discord_bot_token: str | None = Field(default=None, alias="DISCORD_BOT_TOKEN")
     admin_discord_ids: str = Field(default="", alias="ADMIN_DISCORD_IDS")
+    allowed_discord_user_ids: str = Field(default="", alias="ALLOWED_DISCORD_USER_IDS")
+    require_bot_guild_for_login: bool = Field(
+        default=True,
+        alias="REQUIRE_BOT_GUILD_FOR_LOGIN",
+    )
     discord_redirect_uri: str | None = Field(default=None, alias="DISCORD_REDIRECT_URI")
     public_discord_redirect_uri: str | None = Field(
         default=None,
@@ -96,6 +106,14 @@ class Settings(BaseSettings):
     @property
     def admin_discord_id_set(self) -> set[str]:
         return {item.strip() for item in self.admin_discord_ids.split(",") if item.strip()}
+
+    @property
+    def allowed_discord_user_id_set(self) -> set[str]:
+        return {
+            item.strip()
+            for item in self.allowed_discord_user_ids.split(",")
+            if item.strip()
+        }
 
     def is_admin_discord_user(self, discord_id: str | None) -> bool:
         admin_ids = self.admin_discord_id_set

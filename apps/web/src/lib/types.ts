@@ -94,6 +94,9 @@ export interface PlayerState {
   guild_id: string;
   is_playing: boolean;
   is_paused: boolean;
+  is_buffering?: boolean;
+  buffer_progress?: number;
+  preload_mode?: boolean;
   current_track: PlayerTrack | null;
   position_ms: number;
   volume: number;

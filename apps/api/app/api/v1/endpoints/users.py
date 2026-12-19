@@ -114,19 +114,6 @@ async def get_user(
     )
 
 
-@router.post("/me/clear-data")
-async def clear_my_data(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Clear the current user's personal playlists, favorites, and play history."""
-    counts = await UserService(db).clear_user_data(current_user.id)
-    return {
-        "message": "Your personal playlists, favorites, and play history have been cleared.",
-        "deleted_counts": counts,
-    }
-
-
 @router.patch("/{user_id}", response_model=UserResponse)
 async def update_user(
     user_id: int,
@@ -141,19 +128,6 @@ async def update_user(
         **{c.name: getattr(user, c.name) for c in user.__table__.columns},
         mfa_enabled=user.mfa.is_enabled if user.mfa else False,
     )
-
-
-@router.post("/me/clear-data")
-async def clear_my_data(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Clear the current user's personal playlists, favorites, and play history."""
-    counts = await UserService(db).clear_user_data(current_user.id)
-    return {
-        "message": "Your personal playlists, favorites, and play history have been cleared.",
-        "deleted_counts": counts,
-    }
 
 
 @router.delete("/{user_id}", response_model=MessageResponse)

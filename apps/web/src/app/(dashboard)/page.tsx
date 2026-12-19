@@ -131,14 +131,10 @@ export default function NowPlayingPage() {
   const allSessionCards = [...fixedCards, ...personalCards].slice(0, 10);
 
   return (
-    <div className="absolute top-6 bottom-6 left-6 right-6 flex justify-center pointer-events-none">
-      <div className="w-full max-w-[1800px] h-full pointer-events-auto overflow-hidden rounded-[28px] bg-black text-white shadow-2xl ring-1 ring-white/10 flex flex-col relative">
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(88,28,135,0.55),_transparent_34%),radial-gradient(circle_at_top_right,_rgba(30,64,175,0.2),_transparent_30%),linear-gradient(180deg,_#111111_0%,_#050505_42%,_#000_100%)]" />
-
-        <div className="relative z-10 flex flex-1 min-h-0 flex-col">
-          <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 lg:flex-row">
-            <section className="min-h-0 flex-1 overflow-y-auto rounded-[22px] bg-[#121212]/90">
-              <div className="relative overflow-hidden rounded-t-[22px] bg-gradient-to-br from-[#2d155f] via-[#211345] to-[#111111] p-4 md:p-6">
+    <div className="absolute top-2 bottom-2 left-2 right-2 flex justify-center pointer-events-none">
+      <div className="w-full h-full pointer-events-auto text-white flex min-h-0 flex-1 flex-col gap-2 lg:flex-row">
+            <section className="min-h-0 flex-1 overflow-y-auto rounded-lg bg-[#121212]">
+              <div className="relative overflow-hidden rounded-t-lg bg-gradient-to-br from-[#2d155f] via-[#211345] to-[#111111] p-4 md:p-6">
                 <BackgroundWaveform isPlaying={!!(state && state.is_playing && !state.is_paused)} track={track} />
                 <div className="absolute inset-0 bg-[radial-gradient(circle_at_70%_20%,_rgba(132,90,223,0.3),_transparent_30%)] pointer-events-none" />
                 <div className="relative mt-2 grid gap-6 lg:grid-cols-[minmax(0,1fr)_260px] lg:items-end">
@@ -163,13 +159,13 @@ export default function NowPlayingPage() {
                 </div>
               </div>
 
-              <div className="space-y-7 p-4 md:p-6 pb-24 md:pb-32 lg:pb-32">
+              <div className="space-y-6 p-4 md:p-5 pb-24 md:pb-28">
                 <section>
                   <div className="mb-3 flex items-center justify-between">
                     <h2 className="text-sm font-medium text-zinc-400">Server Playlists</h2>
                     <Link href="/playlists" className="text-xs font-semibold uppercase tracking-wide text-zinc-400 hover:text-white transition">Show all</Link>
                   </div>
-                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
                     {serverPlaylists.length > 0 ? serverPlaylists.map((p) => (
                       <Link href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`} key={p.id} className="group flex items-center gap-3 rounded-lg bg-white/10 p-2 transition hover:bg-white/18 cursor-pointer">
                         <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded bg-black/40 flex items-center justify-center">
@@ -214,7 +210,7 @@ export default function NowPlayingPage() {
                     <p className="text-sm font-medium text-zinc-400">Made For</p>
                     <h2 className="text-2xl font-bold tracking-tight text-white">{displayName}</h2>
                   </div>
-                  <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-5">
+                  <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-5">
                     {allSessionCards.map((card) => {
                       const content = (
                         <>
@@ -275,7 +271,7 @@ export default function NowPlayingPage() {
               </div>
             </section>
 
-            <aside className="hidden min-h-0 w-[320px] shrink-0 overflow-y-auto rounded-[22px] bg-[#181818] p-4 ring-1 ring-white/5 lg:block">
+            <aside className="hidden min-h-0 w-[320px] shrink-0 overflow-y-auto rounded-lg bg-[#181818] p-4 ring-1 ring-white/5 lg:block">
               <div className="mb-4 flex items-center justify-between">
                 <h2 className="text-sm font-black">{track ? 'Now Playing' : 'Player'}</h2>
               </div>
@@ -312,8 +308,6 @@ export default function NowPlayingPage() {
                 </div>
               </div>
             </aside>
-          </div>
-        </div>
       </div>
     </div>
   );

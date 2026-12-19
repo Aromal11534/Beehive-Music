@@ -47,3 +47,42 @@ async def test_initial_state_failure_removes_registered_socket(monkeypatch):
         await player.player_websocket(AsyncMock(), "guild", "token")
 
     assert not manager.active_connections
+
+
+def test_normalize_bot_state_forwards_and_clamps_buffering_fields():
+    from app.schemas.player import normalize_bot_state
+
+    normalized = normalize_bot_state({
+        "guildId": "123",
+        "isPlaying": False,
+        "isPaused": False,
+        "isBuffering": True,
+        "bufferProgress": 140,
+        "currentTrack": {"title": "Song", "url": "https://example.com"},
+        "queue": [],
+    })
+    assert normalized["is_buffering"] is True
+    assert normalized["buffer_progress"] == 100
+
+    clamped_low = normalize_bot_state({
+        "guildId": "123",
+        "isBuffering": False,
+        "bufferProgress": -5,
+        "queue": [],
+    })
+    assert clamped_low["is_buffering"] is False
+    assert clamped_low["buffer_progress"] == 0
+    assert clamped_low["preload_mode"] is True
+
+    instant = normalize_bot_state({
+        "guildId": "123",
+        "preloadMode": False,
+        "queue": [],
+    })
+    assert instant["preload_mode"] is False
+
+    cmd = player._validated_web_command({"action": "preload_mode", "value": False, "request_id": str(uuid4())})
+    assert cmd["action"] == "preload_mode"
+    assert cmd["value"] is False
+    with pytest.raises(ValueError, match="Preload mode must be a boolean"):
+        player._validated_web_command({"action": "preload_mode", "value": "yes", "request_id": str(uuid4())})

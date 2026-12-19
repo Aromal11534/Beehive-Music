@@ -27,9 +27,17 @@ class LocalStorageBackend(StorageBackend):
 
         return str(file_path)
 
+    def _resolve_within_base(self, path: str) -> Path | None:
+        base = self.base_path.resolve()
+        candidate = Path(path)
+        resolved = candidate.resolve() if candidate.is_absolute() else (base / candidate).resolve()
+        if resolved == base or not resolved.is_relative_to(base):
+            return None
+        return resolved
+
     async def delete(self, path: str) -> bool:
-        file_path = Path(path)
-        if file_path.exists():
+        file_path = self._resolve_within_base(path)
+        if file_path and file_path.is_file():
             file_path.unlink()
             return True
         return False
@@ -38,7 +46,8 @@ class LocalStorageBackend(StorageBackend):
         return f"/api/v1/avatars/{Path(path).name}"
 
     async def exists(self, path: str) -> bool:
-        return Path(path).exists()
+        file_path = self._resolve_within_base(path)
+        return bool(file_path and file_path.is_file())
 
     @staticmethod
     def _ext_from_content_type(content_type: str) -> str:

@@ -15,7 +15,8 @@ lavalink:
       vimeo: true
       # Do not let user-supplied web URLs turn Lavalink into an internal HTTP client.
       http: false
-      local: false
+      # Local audio playback is restricted to pre-cached files managed by the bot.
+      local: true
     filters:
       volume: true
       equalizer: true
@@ -28,12 +29,20 @@ lavalink:
       channelMix: true
       lowPass: true
     bufferDurationMs: 400
-    frameBufferDurationMs: 2000
+    frameBufferDurationMs: 5000
+    opusEncodingQuality: 6
+    resamplingQuality: LOW
+    useSeekGhosting: false
+    trackStuckThresholdMs: 10000
     youtubePlaylistLoadLimit: 100
-    playerUpdateInterval: 1
+    playerUpdateInterval: 5
     youtubeSearchEnabled: true
     soundcloudSearchEnabled: true
     gc-warnings: true
+    timeouts:
+      connectTimeoutMs: 5000
+      connectionRequestTimeoutMs: 5000
+      socketTimeoutMs: 10000
 
 plugins:
   youtube:
@@ -42,9 +51,9 @@ plugins:
     allowDirectVideoIds: true
     allowDirectPlaylistIds: true
     clients:
+      - ANDROID_VR
       - TV
       - MUSIC
-      - ANDROID_VR
       - WEB
     oauth:
       enabled: false

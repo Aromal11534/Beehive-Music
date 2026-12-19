@@ -1,4 +1,4 @@
-FROM ghcr.io/lavalink-devs/lavalink:4.3.0-alpine
+FROM ghcr.io/lavalink-devs/lavalink:4.3.0
 
 USER root
 ARG YOUTUBE_PLUGIN_VERSION=7e11ffa8e378047f92cf6f61306be769d3bddb80

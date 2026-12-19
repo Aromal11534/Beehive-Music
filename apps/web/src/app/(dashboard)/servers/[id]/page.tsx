@@ -140,7 +140,7 @@ export default function ServerDashboardPage() {
 
       {/* Top Banner */}
       <div 
-        className="relative overflow-hidden rounded-[22px] p-6 lg:p-10 bg-[#111111]"
+        className="relative overflow-hidden rounded-xl p-6 lg:p-10 bg-[#111111]"
         style={{
           backgroundImage: accentColor 
             ? `linear-gradient(to bottom right, ${accentColor}33, ${accentColor}11, #111111)` 
@@ -155,7 +155,7 @@ export default function ServerDashboardPage() {
               : 'radial-gradient(circle at 70% 20%, rgba(245,158,11,0.15), transparent 30%)'
           }}
         />
-        <div className="absolute inset-0 overflow-hidden rounded-[22px] pointer-events-none">
+        <div className="absolute inset-0 overflow-hidden rounded-xl pointer-events-none">
           <BackgroundWaveform isPlaying={isPlaying} track={track} />
         </div>
         

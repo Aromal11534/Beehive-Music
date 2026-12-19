@@ -10,15 +10,16 @@ import { MusicManager } from './music/MusicManager';
 import { RedisService } from './services/RedisService';
 import { GuildSyncService } from './services/GuildSyncService';
 import { isAuthorizedBotAdd } from './utils/guildGuard';
+import { PresenceSyncService, syncApplicationDescription } from './utils/presenceSync';
+import { resolveActiveGuildId } from './utils/activeGuild';
+import { resolveServerPlaylistRole } from './utils/voiceGuard';
 
-// Import commands
-import { play, setMusicManager as setPlayMM } from './commands/music/play';
-import { pause, resume, stop, skip, previous, nowplaying, volume, seek, search, autoplay, setMusicManager as setControlsMM } from './commands/music/controls';
-import { queue, shuffle, loop, clear, remove, move, jump, setMusicManager as setQueueMM } from './commands/queue/queue';
-import { playlist } from './commands/playlist/playlist';
-import { favorites, setMusicManager as setFavMM } from './commands/favorites/favorites';
-import { help } from './commands/general/help';
-import { serverPlayer } from './commands/settings/serverPlayer';
+import { ALL_COMMANDS, bindCommandsMusicManager } from './commands/registry';
+import {
+  announceTrackToBoundChannel,
+  handleButtonInteraction,
+  handleSelectMenuInteraction,
+} from './handlers/componentHandler';
 
 // Extend Client to hold commands
 declare module 'discord.js' {
@@ -105,23 +106,20 @@ async function main() {
   // Initialize services
   const redis = new RedisService();
   const musicManager = new MusicManager(client, redis);
+  const presenceSync = new PresenceSyncService(client, musicManager);
+  musicManager.setTrackAnnounceHandler((guildId) =>
+    announceTrackToBoundChannel(client, musicManager, guildId)
+  );
+  musicManager.setStateChangeHandler((guildId, state) =>
+    presenceSync.syncGuild(guildId, state)
+  );
 
   // Inject music manager into commands
-  setPlayMM(musicManager);
-  setControlsMM(musicManager);
-  setQueueMM(musicManager);
-  setFavMM(musicManager);
+  bindCommandsMusicManager(musicManager);
 
   // Register commands
   client.commands = new Collection<string, BotCommand>();
-  const commands: BotCommand[] = [
-    play, pause, resume, stop, skip, previous, nowplaying,
-    volume, seek, search, autoplay,
-    queue, shuffle, loop, clear, remove, move, jump,
-    playlist, favorites, help, serverPlayer,
-  ];
-
-  for (const cmd of commands) {
+  for (const cmd of ALL_COMMANDS) {
     client.commands.set(cmd.data.name, cmd);
   }
 
@@ -133,15 +131,30 @@ async function main() {
   client.once(Events.ClientReady, async (readyClient) => {
     console.log(`✅ Logged in as ${readyClient.user.tag}`);
     console.log(`📡 Serving ${readyClient.guilds.cache.size} guild(s)`);
+    presenceSync.syncGlobalPresence();
 
     await musicManager.connectLavalink().catch((error) => {
       console.error('[Lavalink] Failed to connect on startup:', error);
     });
 
     await musicManager.restoreQueues(readyClient.guilds.cache.keys());
+    await presenceSync.syncAll();
+    await syncApplicationDescription(readyClient, config.webUrl);
 
     // Sync guilds to API database
     await guildSync.syncGuilds();
+  });
+
+  client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+    if (!client.user || oldState.id !== client.user.id) return;
+    if (oldState.channelId !== newState.channelId) {
+      if (oldState.channelId) {
+        void presenceSync.clearVoiceChannel(oldState.channelId);
+      }
+      if (newState.channelId) {
+        void presenceSync.syncGuild(newState.guild.id);
+      }
+    }
   });
 
   // Event: Guild joined — enforce ADMIN_DISCORD_IDS before syncing the new guild
@@ -163,22 +176,27 @@ async function main() {
     await guildSync.syncGuilds();
   });
 
-  // Event: Interaction
+  // Event: Interaction (slash commands, playback buttons, search select menu)
   client.on(Events.InteractionCreate, async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-
-    const command = client.commands.get(interaction.commandName);
-    if (!command) return;
-
     try {
-      await command.execute(interaction);
+      if (interaction.isChatInputCommand()) {
+        const command = client.commands.get(interaction.commandName);
+        if (!command) return;
+        await command.execute(interaction);
+      } else if (interaction.isButton()) {
+        await handleButtonInteraction(interaction, musicManager);
+      } else if (interaction.isStringSelectMenu()) {
+        await handleSelectMenuInteraction(interaction, musicManager);
+      }
     } catch (error) {
-      console.error(`[Command Error] ${interaction.commandName}:`, error);
-      const content = 'An error occurred while executing this command.';
-      if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({ content, ephemeral: true }).catch(() => { });
-      } else {
-        await interaction.reply({ content, ephemeral: true }).catch(() => { });
+      console.error('[Interaction Error]', error);
+      const content = 'An error occurred while processing that action.';
+      if (interaction.isRepliable()) {
+        if (interaction.replied || interaction.deferred) {
+          await interaction.followUp({ content, ephemeral: true }).catch(() => { });
+        } else {
+          await interaction.reply({ content, ephemeral: true }).catch(() => { });
+        }
       }
     }
   });
@@ -274,6 +292,14 @@ async function main() {
             await musicManager.setLoopMode(guildId, command.value as 'off' | 'track' | 'queue');
           } else {
             throw new Error('Invalid loop mode.');
+          }
+          break;
+        }
+        case 'preload_mode': {
+          if (typeof command.value === 'boolean') {
+            await musicManager.setPreloadMode(guildId, command.value);
+          } else {
+            throw new Error('Invalid preload mode value.');
           }
           break;
         }
@@ -429,6 +455,79 @@ async function main() {
       if (readyKey) {
         await redis.client.lpush(readyKey, '1');
         await redis.client.expire(readyKey, 30);
+      }
+    }
+  });
+
+  // Subscribe to active voice server lookups from the API (default server selection on web open)
+  await redis.subscribe('bot_voice:request', async (message) => {
+    let resultKey: string | undefined;
+    let readyKey: string | undefined;
+    try {
+      const payload = JSON.parse(message) as {
+        request_id?: unknown;
+        discord_user_id?: unknown;
+        allowed_guild_ids?: unknown;
+      };
+      const requestId = typeof payload.request_id === 'string' ? payload.request_id : '';
+      if (!requestId) return;
+
+      resultKey = `bot_voice_result:${requestId}`;
+      readyKey = `bot_voice_ready:${requestId}`;
+
+      const discordUserId = typeof payload.discord_user_id === 'string' ? payload.discord_user_id : null;
+      const allowedGuildIds = Array.isArray(payload.allowed_guild_ids)
+        ? payload.allowed_guild_ids.filter((id): id is string => typeof id === 'string')
+        : [];
+
+      const match = resolveActiveGuildId(client, musicManager, discordUserId, allowedGuildIds);
+      await redis.set(resultKey, JSON.stringify(match), 15);
+    } catch (e) {
+      console.error('[VoiceLookup] Error:', e);
+      if (resultKey) {
+        await redis.set(resultKey, JSON.stringify({ discord_guild_id: null, reason: null }), 15);
+      }
+    } finally {
+      if (readyKey) {
+        await redis.client.lpush(readyKey, '1');
+        await redis.client.expire(readyKey, 15);
+      }
+    }
+  });
+
+  // Subscribe to live member permission lookups from the API (server playlist access)
+  await redis.subscribe('bot_member_perms:request', async (message) => {
+    let resultKey: string | undefined;
+    let readyKey: string | undefined;
+    try {
+      const payload = JSON.parse(message) as {
+        request_id?: unknown;
+        discord_guild_id?: unknown;
+        discord_user_id?: unknown;
+      };
+      const requestId = typeof payload.request_id === 'string' ? payload.request_id : '';
+      if (!requestId) return;
+
+      resultKey = `bot_perms_result:${requestId}`;
+      readyKey = `bot_perms_ready:${requestId}`;
+
+      const discordGuildId = typeof payload.discord_guild_id === 'string' ? payload.discord_guild_id : '';
+      const discordUserId = typeof payload.discord_user_id === 'string' ? payload.discord_user_id : '';
+      const guild = discordGuildId ? client.guilds.cache.get(discordGuildId) : undefined;
+      const role = guild && discordUserId
+        ? await resolveServerPlaylistRole(guild, discordUserId)
+        : 'viewer';
+
+      await redis.set(resultKey, JSON.stringify({ role }), 15);
+    } catch (e) {
+      console.error('[MemberPermsLookup] Error:', e);
+      if (resultKey) {
+        await redis.set(resultKey, JSON.stringify({ role: 'viewer' }), 15);
+      }
+    } finally {
+      if (readyKey) {
+        await redis.client.lpush(readyKey, '1');
+        await redis.client.expire(readyKey, 15);
       }
     }
   });

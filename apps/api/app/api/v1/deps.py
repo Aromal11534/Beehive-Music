@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import extract_client_ip
 from app.core.security import decode_access_token
 from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
 from app.models.guild import DiscordGuild, UserGuildAccess
@@ -61,10 +62,7 @@ async def get_admin_user(
 
 
 def get_client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else None
+    return extract_client_ip(request)
 
 
 async def require_guild_access_by_discord_id(

@@ -9,6 +9,7 @@ export type IconName =
   | 'check-circle'
   | 'clock'
   | 'disc'
+  | 'download'
   | 'headphones'
   | 'library'
   | 'loader'
@@ -37,6 +38,7 @@ export type IconName =
   | 'volume-2'
   | 'x'
   | 'plus'
+  | 'list-play'
   | 'list-plus'
   | 'refresh-cw'
   | 'log-out';
@@ -49,6 +51,7 @@ const paths: Record<IconName, ReactElement> = {
   'check-circle': <path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0z M8.5 12l2.2 2.2 4.8-5" />,
   clock: <path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0z M12 7v5l3 2" />,
   disc: <path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0z M14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z" />,
+  download: <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></>,
   headphones: <path d="M4 14v-2a8 8 0 0 1 16 0v2M6 14h2v6H6a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2zM18 14h-2v6h2a2 2 0 0 0 2-2v-2a2 2 0 0 0-2-2z" />,
   library: <path d="M5 5h3v14H5zM10.5 5h3v14h-3zM16 6l3 12" />,
   loader: <path d="M21 12a9 9 0 1 1-6.219-8.56" />,
@@ -65,6 +68,7 @@ const paths: Record<IconName, ReactElement> = {
   pause: <path d="M9 6v12M15 6v12" />,
   play: <path d="M8 5v14l11-7-11-7z" />,
   plus: <path d="M12 5v14M5 12h14" />,
+  'list-play': <><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/><path d="m16 12 5 3-5 3v-6Z"/></>,
   'list-plus': <><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></>,
   queue: <path d="M4 7h16M4 12h16M4 17h10" />,
   'refresh-cw': <><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" /></>,

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 from app.core.config import get_settings
 from app.core.logging_filters import SensitiveQueryFilter
@@ -64,20 +65,22 @@ def create_app() -> FastAPI:
         version="1.0.0",
         docs_url="/api/docs" if settings.app_env != "production" else None,
         redoc_url="/api/redoc" if settings.app_env != "production" else None,
+        openapi_url="/api/v1/openapi.json" if settings.app_env != "production" else None,
         lifespan=lifespan,
     )
 
     # Rate limiting
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(SlowAPIMiddleware)
 
     # CORS
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     # Routes

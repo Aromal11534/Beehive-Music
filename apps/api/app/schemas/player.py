@@ -22,6 +22,9 @@ class PlayerStateResponse(BaseModel):
     guild_id: str
     is_playing: bool = False
     is_paused: bool = False
+    is_buffering: bool = False
+    buffer_progress: int = 0
+    preload_mode: bool = True
     current_track: QueueTrackResponse | None = None
     position_ms: int = 0
     volume: int = 80
@@ -54,6 +57,9 @@ def normalize_bot_state(raw: dict) -> dict:
         "guild_id": raw.get("guildId", raw.get("guild_id", "")),
         "is_playing": raw.get("isPlaying", raw.get("is_playing", False)),
         "is_paused": raw.get("isPaused", raw.get("is_paused", False)),
+        "is_buffering": bool(raw.get("isBuffering", raw.get("is_buffering", False))),
+        "buffer_progress": max(0, min(100, int(raw.get("bufferProgress", raw.get("buffer_progress", 0)) or 0))),
+        "preload_mode": bool(raw.get("preloadMode", raw.get("preload_mode", True))),
         "current_track": normalize_track(current) if current else None,
         "position_ms": raw.get("positionMs", raw.get("position_ms", 0)),
         "volume": raw.get("volume", 80),

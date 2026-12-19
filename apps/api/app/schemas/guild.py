@@ -77,3 +77,8 @@ class GuildStatsResponse(BaseModel):
     total_playlists: int
     total_users: int
     total_commands: int
+
+
+class ActiveGuildResponse(BaseModel):
+    discord_guild_id: str | None = None
+    source: str | None = None

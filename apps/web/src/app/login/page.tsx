@@ -78,7 +78,7 @@ export default function LoginPage() {
           </div>
 
           <p className="mt-8 text-center text-xs font-medium text-zinc-600">
-            Beehive Music | beehive.teamsyndicate.org
+            Beehive Music | beehive.kiducode.com
           </p>
         </div>
       </div>

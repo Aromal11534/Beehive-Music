@@ -71,12 +71,14 @@ services:
     container_name: beehive-lavalink
     restart: unless-stopped
     environment:
-      - _JAVA_OPTIONS=-Xmx2G
+      - _JAVA_OPTIONS=-Xms768M -Xmx1536M -XX:+UseZGC -XX:+AlwaysPreTouch -Djava.net.preferIPv4Stack=true
       - SERVER_PORT=${LAVALINK_PORT:-2333}
       - LAVALINK_SERVER_PASSWORD=${LAVALINK_PASSWORD}
       - YT_CIPHER_API_TOKEN=${YT_CIPHER_API_TOKEN:-local_dev_token}
+    cpu_shares: 2048
     volumes:
       - ./infra/lavalink/application.yml:/opt/Lavalink/application.yml:ro
+      - audio_cache:/cache/audio:ro
     ports:
       - "127.0.0.1:2333:${LAVALINK_PORT:-2333}"
     healthcheck:
@@ -134,6 +136,9 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-beehive_dev_password}
       - POSTGRES_DB=${POSTGRES_DB:-beehive}
       - INTERNAL_API_TOKEN_FILE=/run/secrets/internal_api_token
+      - LAVALINK_HOST=${LAVALINK_HOST:-lavalink}
+      - LAVALINK_PORT=${LAVALINK_PORT:-2333}
+      - LAVALINK_PASSWORD=${LAVALINK_PASSWORD}
     ports:
       - "127.0.0.1:${API_PUBLISHED_PORT:-8001}:8001"
     volumes:
@@ -173,8 +178,11 @@ services:
       - INTERNAL_API_TOKEN_FILE=/run/secrets/internal_api_token
       - NODE_ENV=${NODE_ENV:-development}
       - LOG_LEVEL=${LOG_LEVEL:-info}
+      - AUDIO_CACHE_DIR=${AUDIO_CACHE_DIR:-/cache/audio}
+      - FRONTEND_URL=${FRONTEND_URL:-https://beehive.kiducode.com}
     volumes:
       - internal_token:/run/secrets:ro
+      - audio_cache:/cache/audio
     depends_on:
       redis:
         condition: service_healthy
@@ -246,6 +254,7 @@ services:
 
 volumes:
   internal_token:
+  audio_cache:
   postgres_data:
   redis_data:
   letsencrypt_data:

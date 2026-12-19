@@ -3,14 +3,20 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.api.v1.endpoints import auth_discord as auth_discord_endpoints
 from app.api.v1.endpoints import guilds as guild_endpoints
 from app.api.v1.endpoints import history as history_endpoints
+from app.api.v1.endpoints import playlists as playlist_endpoints
 from app.api.v1.deps import require_guild_access_by_id
 from app.core.exceptions import AuthorizationError, NotFoundError
 from app.models.guild import DiscordGuild, ServerSettings, UserGuildAccess
+from app.models.playlist import Playlist
 from app.models.user import User
 from app.schemas.guild import ServerSettingsUpdate
+from app.schemas.playlist import PlaylistCreate, PlaylistImportRequest
+from app.services import playlist_service as playlist_service_module
 from app.services.guild_service import GuildService
+from app.services.playlist_service import PlaylistService
 
 
 class _ScalarResult:
@@ -272,3 +278,232 @@ async def test_guild_admin_and_global_admin_reach_settings_update(monkeypatch):
         assert result is updated
         guard.assert_awaited_once_with(11, user, db, allowed_roles={"admin"})
         update.assert_awaited_once_with(11, default_volume=75)
+
+
+@pytest.mark.asyncio
+async def test_get_active_guild_prefers_live_bot_lookup_and_falls_back_to_redis(monkeypatch):
+    import json
+
+    accesses = [
+        UserGuildAccess(
+            id=1,
+            user_id=7,
+            guild_id=10,
+            role="viewer",
+            guild=DiscordGuild(id=10, discord_guild_id="1001", name="Server A"),
+        ),
+        UserGuildAccess(
+            id=2,
+            user_id=7,
+            guild_id=20,
+            role="viewer",
+            guild=DiscordGuild(id=20, discord_guild_id="2002", name="Server B"),
+        ),
+    ]
+    monkeypatch.setattr(
+        guild_endpoints,
+        "GuildService",
+        lambda _db: type("GuildServiceStub", (), {"get_user_guilds": AsyncMock(return_value=accesses)})(),
+    )
+
+    class _FakeRedis:
+        def __init__(self, subscribers=1, rpc_payload=None, mget_values=None):
+            self.subscribers = subscribers
+            self.rpc_payload = rpc_payload
+            self.mget_values = mget_values or [None, None]
+            self.deleted = []
+
+        async def publish(self, _channel, _msg):
+            return self.subscribers
+
+        async def blpop(self, _key, timeout=2):
+            return ("ready", "1") if self.rpc_payload is not None else None
+
+        async def get(self, _key):
+            return json.dumps(self.rpc_payload) if self.rpc_payload is not None else None
+
+        async def delete(self, *keys):
+            self.deleted.extend(keys)
+
+        async def mget(self, _keys):
+            return self.mget_values
+
+    user = _user()
+    user.discord_id = "999"
+
+    # Case 1: Live bot reports user connected in guild 2002
+    monkeypatch.setattr(
+        guild_endpoints,
+        "redis_client",
+        _FakeRedis(subscribers=1, rpc_payload={"discord_guild_id": "2002", "reason": "user_vc"}),
+    )
+    resp = await guild_endpoints.get_active_guild(current_user=user, db=object())
+    assert resp.discord_guild_id == "2002"
+    assert resp.source == "user_vc"
+
+    # Case 2: Bot rejects/returns guild not in allowed list -> falls back cleanly to Redis player_state
+    monkeypatch.setattr(
+        guild_endpoints,
+        "redis_client",
+        _FakeRedis(
+            subscribers=0,
+            mget_values=[None, json.dumps({"isPlaying": True, "currentTrack": {"title": "Track"}})],
+        ),
+    )
+    resp_fallback = await guild_endpoints.get_active_guild(current_user=user, db=object())
+    assert resp_fallback.discord_guild_id == "2002"
+    assert resp_fallback.source == "player_state"
+
+    # Case 3: Unauthorized guild returned by RPC cannot be selected -> returns None if no Redis state
+    monkeypatch.setattr(
+        guild_endpoints,
+        "redis_client",
+        _FakeRedis(subscribers=1, rpc_payload={"discord_guild_id": "9999", "reason": "user_vc"}),
+    )
+    resp_none = await guild_endpoints.get_active_guild(current_user=user, db=object())
+    assert resp_none.discord_guild_id is None
+
+
+def test_discord_guild_role_maps_voice_mod_permissions_to_dj():
+    voice_mod_mask = (
+        auth_discord_endpoints.DISCORD_PERMISSION_MUTE_MEMBERS
+        | auth_discord_endpoints.DISCORD_PERMISSION_DEAFEN_MEMBERS
+        | auth_discord_endpoints.DISCORD_PERMISSION_MOVE_MEMBERS
+    )
+
+    assert auth_discord_endpoints._discord_guild_role({"owner": True, "permissions": "0"}) == "admin"
+    assert (
+        auth_discord_endpoints._discord_guild_role(
+            {"permissions": str(auth_discord_endpoints.DISCORD_PERMISSION_MANAGE_GUILD)}
+        )
+        == "admin"
+    )
+    assert auth_discord_endpoints._discord_guild_role({"permissions": str(voice_mod_mask)}) == "dj"
+    assert (
+        auth_discord_endpoints._discord_guild_role(
+            {
+                "permissions": str(
+                    auth_discord_endpoints.DISCORD_PERMISSION_MUTE_MEMBERS
+                    | auth_discord_endpoints.DISCORD_PERMISSION_MOVE_MEMBERS
+                )
+            }
+        )
+        == "viewer"
+    )
+
+
+@pytest.mark.asyncio
+async def test_dj_role_can_create_and_modify_server_playlist_but_cannot_admin_guild():
+    guild = _guild()
+    access = UserGuildAccess(user_id=7, guild_id=guild.id, role="dj", guild=guild)
+    user = _user()
+    user.discord_id = "user-discord-7"
+    access.user = user
+
+    # Admin-only guild action still rejects dj
+    admin_db = _FakeSession(guild, access)
+    with pytest.raises(AuthorizationError):
+        await require_guild_access_by_id(guild.id, user, admin_db, allowed_roles={"admin"})
+
+    # Server playlist create & modify allow dj
+    class _PlaylistDb(_FakeSession):
+        def __init__(self, *results):
+            super().__init__(*results)
+            self.added = []
+            self.flushed = 0
+
+        def add(self, item):
+            self.added.append(item)
+
+        async def flush(self):
+            self.flushed += 1
+
+    db = _PlaylistDb(access)
+    service = PlaylistService(db)
+    # Bypass Redis in this unit check (already role="dj")
+    async def _no_live_lookup(_gid, _uid):
+        return None
+
+    orig_fetch = playlist_service_module.fetch_live_guild_role
+    playlist_service_module.fetch_live_guild_role = _no_live_lookup
+    try:
+        created = await service.create_playlist(
+            PlaylistCreate(name="Raid Mix", playlist_type="server", owner_guild_id=guild.id),
+            user_id=7,
+        )
+        assert created.owner_guild_id == guild.id
+        server_playlist = Playlist(id=50, name="Raid Mix", playlist_type="server", owner_guild_id=guild.id)
+        await service._ensure_can_modify(server_playlist, user_id=7, is_admin=False)
+    finally:
+        playlist_service_module.fetch_live_guild_role = orig_fetch
+
+
+@pytest.mark.asyncio
+async def test_live_bot_permission_sync_upgrades_viewer_for_server_playlists(monkeypatch):
+    guild = _guild()
+    user = _user()
+    user.discord_id = "user-discord-7"
+    access = UserGuildAccess(user_id=7, guild_id=guild.id, role="viewer", guild=guild, user=user)
+
+    class _FlushDb(_FakeSession):
+        def __init__(self, *results):
+            super().__init__(*results)
+            self.added = []
+            self.flushed = 0
+
+        def add(self, item):
+            self.added.append(item)
+
+        async def flush(self):
+            self.flushed += 1
+
+    monkeypatch.setattr(
+        playlist_service_module,
+        "fetch_live_guild_role",
+        AsyncMock(return_value="dj"),
+    )
+
+    db = _FlushDb(access)
+    service = PlaylistService(db)
+    created = await service.create_playlist(
+        PlaylistCreate(name="Voice Mod Queue", playlist_type="server", owner_guild_id=guild.id),
+        user_id=7,
+    )
+    assert created.owner_guild_id == guild.id
+    assert access.role == "dj"
+    assert db.flushed >= 2
+
+    # Unprivileged viewer remains blocked even before external import fetch runs
+    viewer_access = UserGuildAccess(user_id=8, guild_id=guild.id, role="viewer", guild=guild, user=user)
+    monkeypatch.setattr(
+        playlist_service_module,
+        "fetch_live_guild_role",
+        AsyncMock(return_value="viewer"),
+    )
+    fetch_mock = AsyncMock(side_effect=AssertionError("importer should not run for unauthorized users"))
+    from app.services import importer as importer_module
+    monkeypatch.setattr(importer_module.importer, "fetch_playlist", fetch_mock)
+
+    viewer = _user()
+    viewer.id = 8
+    viewer.discord_id = "user-discord-8"
+    from starlette.requests import Request
+    fake_request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/playlists/import",
+        "headers": [],
+        "client": ("127.0.0.1", 12345),
+    })
+    with pytest.raises(AuthorizationError):
+        await playlist_endpoints.import_playlist(
+            request=fake_request,
+            data=PlaylistImportRequest(
+                url="https://www.youtube.com/playlist?list=PL123456",
+                playlist_type="server",
+                owner_guild_id=guild.id,
+            ),
+            current_user=viewer,
+            db=_FlushDb(viewer_access),
+        )
+    fetch_mock.assert_not_awaited()

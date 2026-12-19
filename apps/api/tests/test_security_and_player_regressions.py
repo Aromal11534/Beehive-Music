@@ -140,3 +140,130 @@ def test_server_queue_limit_matches_bot_capacity():
     assert ServerSettingsUpdate(max_queue_size=500).max_queue_size == 500
     with pytest.raises(PydanticValidationError):
         ServerSettingsUpdate(max_queue_size=501)
+
+
+def test_extract_client_ip_only_trusts_private_proxies():
+    from types import SimpleNamespace
+    from app.core.rate_limit import extract_client_ip
+
+    direct_public = SimpleNamespace(
+        client=SimpleNamespace(host="198.51.100.10"),
+        headers={"x-forwarded-for": "1.2.3.4", "cf-connecting-ip": "5.6.7.8"},
+    )
+    assert extract_client_ip(direct_public) == "198.51.100.10"
+
+    proxied_cf = SimpleNamespace(
+        client=SimpleNamespace(host="172.19.0.1"),
+        headers={"cf-connecting-ip": "203.0.113.5", "x-real-ip": "203.0.113.5"},
+    )
+    assert extract_client_ip(proxied_cf) == "203.0.113.5"
+
+    spoofed_header = SimpleNamespace(
+        client=SimpleNamespace(host="172.19.0.1"),
+        headers={"x-real-ip": "not-an-ip", "x-forwarded-for": "9.9.9.9, 198.51.100.20"},
+    )
+    assert extract_client_ip(spoofed_header) == "198.51.100.20"
+
+
+@pytest.mark.asyncio
+async def test_discord_login_enforces_allowlist_and_shared_guild(monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+    from app.api.v1.endpoints import auth_discord
+
+    class _NoGuildDb:
+        async def execute(self, _stmt):
+            return type("Res", (), {"scalar_one_or_none": lambda self: None})()
+
+    monkeypatch.setattr(
+        auth_discord,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            ADMIN_DISCORD_IDS="111",
+            ALLOWED_DISCORD_USER_IDS="",
+            REQUIRE_BOT_GUILD_FOR_LOGIN=True,
+        ),
+    )
+
+    # Non-admin with zero shared guilds is blocked before account creation.
+    with pytest.raises(HTTPException) as exc_info:
+        await auth_discord._ensure_discord_login_allowed(_NoGuildDb(), "222", [])
+    assert exc_info.value.status_code == 403
+
+    # Admin bypasses shared-guild check even before inviting the bot.
+    await auth_discord._ensure_discord_login_allowed(_NoGuildDb(), "111", [])
+
+    # Explicit user allowlist blocks unlisted non-admin accounts even with guilds.
+    monkeypatch.setattr(
+        auth_discord,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            ADMIN_DISCORD_IDS="111",
+            ALLOWED_DISCORD_USER_IDS="333",
+            REQUIRE_BOT_GUILD_FOR_LOGIN=True,
+        ),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await auth_discord._ensure_discord_login_allowed(AsyncMock(), "222", [{"id": "999"}])
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_local_storage_delete_stays_confined_to_base_path(tmp_path):
+    from app.storage.local import LocalStorageBackend
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    backend = LocalStorageBackend(str(tmp_path / "avatars"))
+
+    assert await backend.delete(str(outside)) is False
+    assert outside.exists()
+
+
+@pytest.mark.asyncio
+async def test_websocket_rejects_disallowed_origin(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.api.v1.endpoints import player
+
+    monkeypatch.setattr(
+        player,
+        "get_settings",
+        lambda: Settings(_env_file=None, CORS_ALLOWED_ORIGINS="https://beehive.kiducode.com"),
+    )
+    ws = SimpleNamespace(headers={"origin": "https://evil.example"}, close=AsyncMock())
+
+    await player.player_websocket(ws, "123", "token")
+    ws.close.assert_awaited_once_with(code=4403, reason="Forbidden origin")
+
+
+def test_internal_discord_endpoints_require_matching_internal_token(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.api.v1.endpoints import internal_discord
+    from app.core.exceptions import AuthenticationError
+
+    monkeypatch.setattr(
+        internal_discord,
+        "get_settings",
+        lambda: SimpleNamespace(internal_api_token="secret-internal-token-1234567890"),
+    )
+
+    with pytest.raises(AuthenticationError):
+        internal_discord.verify_internal_token("Bearer wrong-token")
+
+    with pytest.raises(AuthenticationError):
+        internal_discord.verify_internal_token(None)
+
+    internal_discord.verify_internal_token("Bearer secret-internal-token-1234567890")
+
+    monkeypatch.setattr(
+        internal_discord,
+        "get_settings",
+        lambda: SimpleNamespace(internal_api_token=None),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        internal_discord.verify_internal_token("Bearer anything")
+    assert exc_info.value.status_code == 503

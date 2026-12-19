@@ -21,7 +21,7 @@ services:
     networks:
       - baota_net
     environment:
-      - _JAVA_OPTIONS=-Xmx2G
+      - _JAVA_OPTIONS=-Xms512M -Xmx1536M -XX:+UseG1GC -XX:MaxGCPauseMillis=25 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -Djava.net.preferIPv4Stack=true
       - SERVER_PORT=${LAVALINK_PORT:-2333}
       - LAVALINK_SERVER_PASSWORD=${LAVALINK_PASSWORD}
       - YT_CIPHER_API_TOKEN=${YT_CIPHER_API_TOKEN}

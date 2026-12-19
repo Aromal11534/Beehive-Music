@@ -84,7 +84,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const current = stateRef.current;
     if (!current) return 0;
     const duration = current.current_track?.duration_ms || current.current_track?.duration || 0;
-    if (current.is_playing && !current.is_paused && !isDraggingRef.current) {
+    if (current.is_playing && !current.is_paused && !current.is_buffering && !isDraggingRef.current) {
       const elapsed = performance.now() - lastUpdateRef.current;
       const interpolated = positionRef.current + elapsed;
       return duration > 0 ? Math.min(interpolated, duration) : interpolated;

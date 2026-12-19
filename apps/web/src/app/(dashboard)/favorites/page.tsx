@@ -7,8 +7,6 @@ import type { FavoriteTrack } from '@/lib/types';
 import { Icon } from '@/components/icons';
 import { useGuilds } from '@/context/GuildContext';
 import { FallbackImage } from '@/components/FallbackImage';
-import { BackgroundWaveform } from '@/components/BackgroundWaveform';
-import { usePlayer } from '@/context/PlayerContext';
 
 function getErrorMessage(error: unknown, fallback: string) {
   if (error instanceof ApiError) return error.message;
@@ -31,9 +29,6 @@ export default function FavoritesPage() {
   const [isLoading, setIsLoading] = useState(true);
   const { selectedGuild } = useGuilds();
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
-  const { state } = usePlayer();
-  const track = state?.current_track;
-  const isPlaying = !!(state && state.is_playing && !state.is_paused);
 
   const loadFavorites = async () => {
     setIsLoading(true);
@@ -68,11 +63,12 @@ export default function FavoritesPage() {
 
   const importFavorites = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importUrl.trim()) return;
+    const cleanUrl = importUrl.trim();
+    if (!cleanUrl) return;
     setImporting(true);
     
     try {
-      const response = await api.post<FavoriteTrack[]>('/favorites/import', { url: importUrl });
+      const response = await api.post<FavoriteTrack[]>('/favorites/import', { url: cleanUrl });
       setFavorites(response);
       setImportUrl('');
       setShowImportModal(false);
@@ -101,13 +97,13 @@ export default function FavoritesPage() {
     return `${m}:${(s % 60).toString().padStart(2, '0')}`;
   };
 
-  const handlePlay = async (track: FavoriteTrack, action: 'play' | 'queue', trackIndex?: number) => {
+  const handlePlay = async (track: FavoriteTrack, action: 'play' | 'queue' | 'play-from', trackIndex?: number) => {
     if (!selectedGuild) {
       toast.error('Please select a server first.');
       return;
     }
     try {
-      if (action === 'queue' || trackIndex === undefined) {
+      if (action !== 'play-from' || trackIndex === undefined) {
         await api.post('/player/play', {
           guild_id: selectedGuild,
           track: {
@@ -119,7 +115,7 @@ export default function FavoritesPage() {
             artwork_url: track.artwork_url,
             source: track.source || 'unknown',
           },
-          action,
+          action: action === 'queue' ? 'queue' : 'play',
         });
       } else {
         let tracksToSend: FavoriteTrack[];
@@ -148,7 +144,13 @@ export default function FavoritesPage() {
       }
       setFeedbackId(`${track.id}-${action}`);
       setTimeout(() => setFeedbackId(null), 2000);
-      toast.success(action === 'play' ? 'Playing track' : 'Added to queue');
+      toast.success(
+        action === 'play'
+          ? 'Playing track'
+          : action === 'play-from'
+            ? 'Playing favorites from here'
+            : 'Added to queue'
+      );
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, 'Failed to play track.'));
     }
@@ -189,73 +191,56 @@ export default function FavoritesPage() {
   };
 
   return (
-    <div className="absolute top-6 bottom-6 left-6 right-6 flex justify-center pointer-events-none animate-fade-in">
-      <div className="w-full max-w-[1800px] h-full pointer-events-auto overflow-hidden rounded-[28px] bg-black text-white shadow-2xl ring-1 ring-white/10 flex flex-col relative">
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(180,83,9,0.25),_transparent_34%),radial-gradient(circle_at_top_right,_rgba(161,98,7,0.15),_transparent_30%),linear-gradient(180deg,_#111111_0%,_#050505_42%,_#000_100%)]" />
-
-        <div className="relative z-10 flex flex-1 min-h-0 flex-col">
-          <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-            <section className="min-h-0 flex-1 overflow-y-auto rounded-[22px] bg-[#121212]/90">
+    <div className="absolute top-2 bottom-2 left-2 right-2 flex justify-center pointer-events-none animate-fade-in">
+      <div className="w-full h-full pointer-events-auto text-white flex min-h-0 flex-1 flex-col gap-2">
+            <section className="min-h-0 flex-1 overflow-y-auto rounded-lg bg-[#121212]">
               
-              {/* Top Gradient Banner */}
-              <div className="relative rounded-t-[22px] shrink-0 bg-gradient-to-br from-[#78350f] via-[#451a03] to-[#111111] p-4 md:p-6 lg:p-8 z-10">
-                <div className="absolute inset-0 overflow-hidden rounded-t-[22px] pointer-events-none">
-                  <BackgroundWaveform isPlaying={isPlaying} track={track} />
-                  <div className="absolute inset-0 bg-[radial-gradient(circle_at_70%_20%,_rgba(251,191,36,0.15),_transparent_30%)]" />
-                </div>
-                
-                <div className="relative flex flex-col md:flex-row md:items-end justify-between gap-4">
-                  <div>
-                    <p className="text-sm font-semibold text-zinc-300 flex items-center gap-2">
-                      <Icon name="star" className="w-4 h-4 text-amber-400" /> Your Favorites
-                    </p>
-                    <h1 className="mt-1 text-4xl font-black tracking-tight text-white md:text-5xl">
-                      Liked Songs
-                    </h1>
-                    <p className="mt-3 max-w-xl text-sm text-zinc-300">
-                      {favorites.length} {favorites.length === 1 ? 'track' : 'tracks'} saved to your personal favorites.
-                    </p>
-                  </div>
-                  {favorites.length > 0 && (
-                    <div className="flex items-center gap-6 shrink-0 mt-4 md:mt-0 pb-2">
-                      <button 
-                        onClick={() => handlePlayFavorites('play')} 
-                        className="w-14 h-14 bg-amber-500 text-black rounded-full flex items-center justify-center hover:scale-105 hover:bg-amber-400 transition-transform shadow-xl shrink-0"
+              {/* Main Content Area */}
+              <div className="p-4 md:p-6 pb-24 md:pb-32 lg:pb-32">
+                {favorites.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-4 mb-5 pb-4 border-b border-white/5">
+                    <span className="text-xs font-medium text-zinc-400 tabular-nums">
+                      {favorites.length} {favorites.length === 1 ? 'track' : 'tracks'}
+                    </span>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        onClick={() => handlePlayFavorites('play')}
+                        className="w-10 h-10 bg-amber-500 text-black rounded-full flex items-center justify-center hover:scale-105 hover:bg-amber-400 transition-transform shadow-lg shrink-0"
                         title="Play"
                       >
-                        <Icon name="play" className="w-6 h-6 fill-black ml-1" />
+                        <Icon name="play" className="w-4 h-4 fill-black ml-0.5" />
                       </button>
-                      <button 
-                        onClick={() => setShuffleEnabled(!shuffleEnabled)} 
+                      <button
+                        onClick={() => setShuffleEnabled(!shuffleEnabled)}
                         className={`p-2 transition-all shrink-0 ${shuffleEnabled ? 'text-amber-500 hover:text-amber-400 hover:scale-105' : 'text-zinc-500 hover:text-zinc-400 hover:scale-105'}`}
                         title={shuffleEnabled ? 'Disable Shuffle' : 'Enable Shuffle'}
                       >
-                        <Icon name="shuffle" className="w-7 h-7" />
+                        <Icon name="shuffle" className="w-5 h-5" />
                       </button>
 
                       <div className="relative">
-                        <button 
+                        <button
                           onClick={() => setShowDropdown(!showDropdown)}
                           className="p-2 text-zinc-400 hover:text-white transition-colors shrink-0"
                           title="More options"
                         >
-                          <Icon name="more-horizontal" className="w-7 h-7" />
+                          <Icon name="more-horizontal" className="w-5 h-5" />
                         </button>
-                        
+
                         {showDropdown && (
                           <>
                             <div className="fixed inset-0 z-40" onClick={() => setShowDropdown(false)} />
-                            <div className="absolute top-full left-0 md:left-auto md:right-0 mt-2 w-48 bg-zinc-900 border border-white/10 rounded-2xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+                            <div className="absolute top-full right-0 mt-2 w-48 bg-zinc-900 border border-white/10 rounded-2xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
                               <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(251,191,36,0.15),_transparent_80%)] pointer-events-none" />
                               <div className="relative p-1">
-                                <button 
+                                <button
                                   onClick={() => { handlePlayFavorites('queue'); setShowDropdown(false); }}
                                   className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
                                 >
                                   <Icon name="list-plus" className="w-4 h-4 text-amber-400" />
                                   Add to queue
                                 </button>
-                                <button 
+                                <button
                                   onClick={() => { setShowImportModal(true); setShowDropdown(false); }}
                                   className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
                                 >
@@ -268,12 +253,8 @@ export default function FavoritesPage() {
                         )}
                       </div>
                     </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Main Content Area */}
-              <div className="p-4 md:p-6 lg:p-8 pb-24 md:pb-32 lg:pb-32">
+                  </div>
+                )}
                 <div className="space-y-2">
                   {isLoading ? (
                     <div className="flex min-h-[300px] items-center justify-center text-zinc-400">
@@ -297,10 +278,13 @@ export default function FavoritesPage() {
                         </div>
                         
                         <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                          <button onClick={() => handlePlay(t, 'play', i)} className="p-2 rounded-full hover:bg-amber-500 hover:text-amber-950 text-zinc-300 transition" title="Play Now">
+                          <button onClick={() => handlePlay(t, 'play')} className="p-2 rounded-full hover:bg-amber-500 hover:text-amber-950 text-zinc-300 transition" title="Play Now">
                             {feedbackId === `${t.id}-play` ? <Icon name="check-circle" className="w-4 h-4" /> : <Icon name="play" className="w-4 h-4" />}
                           </button>
-                          <button onClick={() => handlePlay(t, 'queue', i)} className="p-2 rounded-full hover:bg-white/10 text-zinc-300 transition" title="Add to Queue">
+                          <button onClick={() => handlePlay(t, 'play-from', i)} className="p-2 rounded-full hover:bg-amber-500/20 hover:text-amber-300 text-zinc-300 transition" title="Play From Here">
+                            {feedbackId === `${t.id}-play-from` ? <Icon name="check-circle" className="w-4 h-4 text-amber-400" /> : <Icon name="list-play" className="w-4 h-4" />}
+                          </button>
+                          <button onClick={() => handlePlay(t, 'queue')} className="p-2 rounded-full hover:bg-white/10 text-zinc-300 transition" title="Add to Queue">
                             {feedbackId === `${t.id}-queue` ? <Icon name="check-circle" className="w-4 h-4 text-amber-400" /> : <Icon name="list-plus" className="w-4 h-4" />}
                           </button>
                           <button onClick={(e) => removeFavorite(t.id, e)} className="p-2 rounded-full hover:bg-red-500/20 hover:text-red-400 text-zinc-500 transition" title="Remove from Favorites">
@@ -325,8 +309,6 @@ export default function FavoritesPage() {
                 </div>
               </div>
             </section>
-          </div>
-        </div>
       </div>
 
       {/* Import Modal */}
@@ -339,7 +321,7 @@ export default function FavoritesPage() {
               <div className="flex flex-col gap-1 pr-4">
                 <h3 className="text-xl font-black text-white">Import to Favorites</h3>
                 <p className="text-sm text-zinc-400">
-                  Paste a link from Spotify or YouTube Music.
+                  Paste a link from Spotify, YouTube, or YouTube Music.
                 </p>
               </div>
               <button disabled={importing} onClick={() => setShowImportModal(false)} className="p-2 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0 disabled:opacity-50">
@@ -352,10 +334,10 @@ export default function FavoritesPage() {
                 <div>
                   <label className="block text-xs font-bold text-zinc-500 uppercase tracking-wider mb-2">Playlist Link</label>
                   <input
-                    type="url"
+                    type="text"
                     value={importUrl}
                     onChange={(e) => setImportUrl(e.target.value)}
-                    placeholder="https://open.spotify.com/playlist/..."
+                    placeholder="https://youtube.com/playlist?list=... or https://open.spotify.com/playlist/..."
                     className="w-full px-5 py-4 bg-black/40 border border-white/10 rounded-2xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-amber-500/50 transition font-medium text-sm"
                     autoFocus
                     disabled={importing}

@@ -1,9 +1,10 @@
 """Playlist endpoints."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.rate_limit import limiter
 from app.api.v1.deps import get_current_user
 from app.schemas.playlist import (
     PlaylistCreate, PlaylistUpdate, PlaylistResponse,
@@ -40,7 +41,7 @@ async def create_playlist(
 ):
     """Create a new playlist."""
     service = PlaylistService(db)
-    playlist = await service.create_playlist(data, current_user.id)
+    playlist = await service.create_playlist(data, current_user.id, current_user.is_admin)
     return PlaylistResponse(
         **{c.name: getattr(playlist, c.name) for c in playlist.__table__.columns},
         track_count=0,
@@ -48,22 +49,29 @@ async def create_playlist(
 
 
 @router.post("/import", response_model=PlaylistResponse, status_code=201)
+@limiter.limit("10/minute")
 async def import_playlist(
+    request: Request,
     data: PlaylistImportRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Import a playlist from Spotify or YouTube Music."""
+    """Import a playlist from Spotify, YouTube, or YouTube Music."""
     from app.services.importer import importer
-    from fastapi import HTTPException
-    
+
+    service = PlaylistService(db)
+    if data.playlist_type == "server":
+        await service.ensure_can_create_server_playlist(
+            data.owner_guild_id,
+            current_user.id,
+            is_admin=current_user.is_admin,
+        )
+
     try:
         imported_data = await importer.fetch_playlist(data.url)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-        
-    service = PlaylistService(db)
-    
+
     # Create the playlist
     playlist_create = PlaylistCreate(
         name=imported_data["name"],
@@ -72,7 +80,7 @@ async def import_playlist(
         owner_guild_id=data.owner_guild_id,
         is_public=False
     )
-    playlist = await service.create_playlist(playlist_create, current_user.id)
+    playlist = await service.create_playlist(playlist_create, current_user.id, current_user.is_admin)
     
     playlist = await service.append_imported_tracks(
         playlist.id, imported_data["tracks"], current_user.id, current_user.is_admin
@@ -84,15 +92,16 @@ async def import_playlist(
 
 
 @router.post("/{playlist_id}/import", response_model=PlaylistResponse, status_code=201)
+@limiter.limit("10/minute")
 async def append_playlist(
+    request: Request,
     playlist_id: int,
     data: PlaylistAppendRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Append a playlist from Spotify or YouTube Music to an existing playlist."""
+    """Append a playlist from Spotify, YouTube, or YouTube Music to an existing playlist."""
     from app.services.importer import importer
-    from fastapi import HTTPException
     
     # First verify the playlist exists and the user can modify it
     service = PlaylistService(db)

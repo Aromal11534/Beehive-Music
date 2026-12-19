@@ -1,7 +1,9 @@
 """Playlist management service."""
 
 from datetime import datetime, timezone
+import json
 import logging
+import uuid
 
 from fastapi import HTTPException
 from pydantic import ValidationError as ModelValidationError
@@ -11,25 +13,75 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import NotFoundError, AuthorizationError, ConflictError, ValidationError
-from app.models.guild import UserGuildAccess
+from app.core.redis import redis_client
+from app.models.guild import DiscordGuild, UserGuildAccess
 from app.models.history import PlayHistory
 from app.models.playlist import Playlist, PlaylistTrack
+from app.models.user import User
 from app.schemas.playlist import PlaylistCreate, PlaylistUpdate, PlaylistTrackAdd
 
 logger = logging.getLogger(__name__)
+SERVER_PLAYLIST_WRITE_ROLES = {"admin", "moderator", "dj"}
+
+
+async def fetch_live_guild_role(discord_guild_id: str, discord_user_id: str) -> str | None:
+    """Query the live Discord bot for a member's current playlist permission role."""
+    request_id = str(uuid.uuid4())
+    result_key = f"bot_perms_result:{request_id}"
+    ready_key = f"bot_perms_ready:{request_id}"
+    try:
+        subscribers = await redis_client.publish(
+            "bot_member_perms:request",
+            json.dumps({
+                "request_id": request_id,
+                "discord_guild_id": discord_guild_id,
+                "discord_user_id": discord_user_id,
+            }),
+        )
+        if subscribers >= 1:
+            await redis_client.blpop(ready_key, timeout=2)
+            raw_result = await redis_client.get(result_key)
+            await redis_client.delete(result_key, ready_key)
+            if raw_result:
+                parsed = json.loads(raw_result)
+                role = parsed.get("role")
+                if isinstance(role, str) and role in {"admin", "dj", "viewer"}:
+                    return role
+    except Exception as exc:
+        logger.debug("Live guild permission lookup failed: %s", exc)
+    return None
 
 
 class PlaylistService:
     def __init__(self, db: AsyncSession):
         self.db = db
+        self._synced_guild_roles: dict[tuple[int, int], str] = {}
 
-    async def create_playlist(self, data: PlaylistCreate, user_id: int) -> Playlist:
+    async def ensure_can_create_server_playlist(
+        self,
+        owner_guild_id: int | None,
+        user_id: int,
+        is_admin: bool = False,
+    ) -> None:
+        if owner_guild_id is None:
+            raise AuthorizationError("Server playlist requires a guild")
+        if is_admin:
+            return
+        if not await self._has_guild_playlist_write_access(user_id, owner_guild_id):
+            raise AuthorizationError("You don't have permission to create server playlists")
+
+    async def create_playlist(
+        self,
+        data: PlaylistCreate,
+        user_id: int,
+        is_admin: bool = False,
+    ) -> Playlist:
         if data.playlist_type == "server":
-            if data.owner_guild_id is None:
-                raise AuthorizationError("Server playlist requires a guild")
-            access = await self._get_guild_access(user_id, data.owner_guild_id)
-            if not access or access.role not in {"admin", "moderator", "dj"}:
-                raise AuthorizationError("You don't have permission to create server playlists")
+            await self.ensure_can_create_server_playlist(
+                data.owner_guild_id,
+                user_id,
+                is_admin=is_admin,
+            )
 
         playlist = Playlist(
             name=data.name,
@@ -153,7 +205,7 @@ class PlaylistService:
         seen_urls = {track.track_url for track in playlist.tracks}
         original_count = len(playlist.tracks)
         position = self._next_position(playlist)
-        for raw in tracks:
+        for raw in tracks[:200]:
             try:
                 data = PlaylistTrackAdd.model_validate(raw)
                 if data.track_url in seen_urls:
@@ -206,11 +258,59 @@ class PlaylistService:
     async def _ensure_can_modify(self, playlist: Playlist, user_id: int, is_admin: bool = False):
         if is_admin or playlist.owner_user_id == user_id:
             return
-        if playlist.owner_guild_id:
-            access = await self._get_guild_access(user_id, playlist.owner_guild_id)
-            if access and access.role in {"admin", "moderator", "dj"}:
-                return
+        if playlist.owner_guild_id and await self._has_guild_playlist_write_access(user_id, playlist.owner_guild_id):
+            return
         raise AuthorizationError("You don't have permission to modify this playlist")
+
+    async def _has_guild_playlist_write_access(self, user_id: int, guild_id: int) -> bool:
+        cache_key = (user_id, guild_id)
+        cached_role = self._synced_guild_roles.get(cache_key)
+        if cached_role is not None:
+            return cached_role in SERVER_PLAYLIST_WRITE_ROLES
+
+        access = await self._get_guild_access(user_id, guild_id)
+        if not access:
+            return False
+
+        role = await self._resolve_live_guild_role(access, user_id)
+        self._synced_guild_roles[cache_key] = role
+        return role in SERVER_PLAYLIST_WRITE_ROLES
+
+    async def _resolve_live_guild_role(self, access: UserGuildAccess, user_id: int) -> str:
+        role = access.role
+        if role == "admin":
+            return role
+        try:
+            discord_guild_id = getattr(getattr(access, "guild", None), "discord_guild_id", None)
+            if not isinstance(discord_guild_id, str) or not discord_guild_id:
+                guild_res = await self.db.execute(
+                    select(DiscordGuild.discord_guild_id).where(DiscordGuild.id == access.guild_id)
+                )
+                discord_guild_id = guild_res.scalar_one_or_none()
+
+            discord_user_id = getattr(getattr(access, "user", None), "discord_id", None)
+            if not isinstance(discord_user_id, str) or not discord_user_id:
+                user_res = await self.db.execute(
+                    select(User.discord_id).where(User.id == user_id)
+                )
+                discord_user_id = user_res.scalar_one_or_none()
+
+            if (
+                not isinstance(discord_guild_id, str)
+                or not discord_guild_id
+                or not isinstance(discord_user_id, str)
+                or not discord_user_id
+            ):
+                return role
+
+            live_role = await fetch_live_guild_role(discord_guild_id, discord_user_id)
+            if live_role in {"admin", "dj", "viewer"} and live_role != access.role:
+                access.role = live_role
+                await self.db.flush()
+                return live_role
+        except Exception as exc:
+            logger.debug("Live guild role sync skipped: %s", exc)
+        return role
 
     async def _get_guild_access(self, user_id: int, guild_id: int) -> UserGuildAccess | None:
         result = await self.db.execute(

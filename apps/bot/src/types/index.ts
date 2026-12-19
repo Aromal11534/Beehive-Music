@@ -22,17 +22,25 @@ export interface QueueTrack {
   requestedBy: string;
   requestedById?: string;
   maxDurationMs?: number;
+  preloadedAt?: number;
+  preloadedMaxDurationMs?: number;
 }
 
 export type LoopMode = 'off' | 'track' | 'queue';
+export type FilterPreset = 'off' | 'bassboost' | 'nightcore' | 'vaporwave' | '8d' | 'karaoke' | 'lofi';
 
 export interface GuildPlayerState {
   guildId: string;
   isPlaying: boolean;
   isPaused: boolean;
+  isBuffering: boolean;
+  bufferProgress: number;
+  preloadMode: boolean;
   currentTrack: QueueTrack | null;
   positionMs: number;
   volume: number;
   loopMode: LoopMode;
+  autoplay: boolean;
+  activeFilter: FilterPreset;
   queue: QueueTrack[];
 }

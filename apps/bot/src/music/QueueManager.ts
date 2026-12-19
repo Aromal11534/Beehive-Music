@@ -2,7 +2,7 @@
  * Queue Manager — per-guild queue with loop, shuffle, history
  */
 
-import { QueueTrack, LoopMode } from '../types';
+import { QueueTrack, LoopMode, FilterPreset } from '../types';
 
 const MAX_HISTORY = 100;
 
@@ -12,6 +12,8 @@ export interface QueueSnapshot {
   history: QueueTrack[];
   current: QueueTrack | null;
   loopMode: LoopMode;
+  autoplay?: boolean;
+  preloadMode?: boolean;
   volume: number;
   savedAt: string;
 }
@@ -21,6 +23,9 @@ export class QueueManager {
   public history: QueueTrack[] = [];
   public current: QueueTrack | null = null;
   public loopMode: LoopMode = 'off';
+  public autoplay: boolean = false;
+  public preloadMode: boolean = true;
+  public activeFilter: FilterPreset = 'off';
   public volume: number = 80;
   public maxSize: number = 500;
   private nextQueueId = 1;
@@ -33,6 +38,8 @@ export class QueueManager {
   static fromSnapshot(snapshot: QueueSnapshot): QueueManager {
     const queue = new QueueManager();
     queue.loopMode = snapshot.loopMode;
+    queue.autoplay = Boolean(snapshot.autoplay);
+    queue.preloadMode = snapshot.preloadMode ?? true;
     queue.volume = snapshot.volume;
     queue.history = snapshot.history.slice(-MAX_HISTORY).map((track) => queue.withQueueId(track));
 
@@ -127,10 +134,27 @@ export class QueueManager {
     this.tracks = [];
   }
 
+  removeDuplicates(): number {
+    const seen = new Set<string>();
+    const deduped: QueueTrack[] = [];
+    for (const track of this.tracks) {
+      const key = track.identifier
+        ? `${track.source}:${track.identifier}`
+        : (track.url || track.title.trim().toLowerCase());
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(track);
+    }
+    const removed = this.tracks.length - deduped.length;
+    this.tracks = deduped;
+    return removed;
+  }
+
   reset(): void {
     this.tracks = [];
     this.history = [];
     this.current = null;
+    this.activeFilter = 'off';
   }
 
   toSnapshot(): QueueSnapshot {
@@ -140,6 +164,8 @@ export class QueueManager {
       history: this.history,
       current: this.current,
       loopMode: this.loopMode,
+      autoplay: this.autoplay,
+      preloadMode: this.preloadMode,
       volume: this.volume,
       savedAt: new Date().toISOString(),
     };

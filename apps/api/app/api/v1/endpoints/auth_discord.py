@@ -15,6 +15,7 @@ from app.api.v1.deps import get_client_ip, get_current_user
 from app.api.v1.endpoints.avatars import _sanitize_avatar
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import limiter
 from app.core.redis import redis_client
 from app.models.guild import DiscordGuild, UserGuildAccess
 from app.models.user import User
@@ -27,6 +28,14 @@ router = APIRouter(prefix="/auth/discord", tags=["auth-discord"])
 
 DISCORD_PERMISSION_ADMINISTRATOR = 0x8
 DISCORD_PERMISSION_MANAGE_GUILD = 0x20
+DISCORD_PERMISSION_MUTE_MEMBERS = 0x400000
+DISCORD_PERMISSION_DEAFEN_MEMBERS = 0x800000
+DISCORD_PERMISSION_MOVE_MEMBERS = 0x1000000
+DISCORD_SERVER_PLAYLIST_MOD_MASK = (
+    DISCORD_PERMISSION_MUTE_MEMBERS
+    | DISCORD_PERMISSION_DEAFEN_MEMBERS
+    | DISCORD_PERMISSION_MOVE_MEMBERS
+)
 DISCORD_AVATAR_SYNC_TTL_SECONDS = 3600
 
 
@@ -47,6 +56,8 @@ def _discord_guild_role(guild: dict[str, Any]) -> str:
 
     if permissions & (DISCORD_PERMISSION_ADMINISTRATOR | DISCORD_PERMISSION_MANAGE_GUILD):
         return "admin"
+    if (permissions & DISCORD_SERVER_PLAYLIST_MOD_MASK) == DISCORD_SERVER_PLAYLIST_MOD_MASK:
+        return "dj"
     return "viewer"
 
 
@@ -382,14 +393,47 @@ async def _reconcile_guild_access(
     return len(bot_guilds)
 
 
+async def _ensure_discord_login_allowed(
+    db: AsyncSession,
+    discord_id: str,
+    discord_guilds: list[dict[str, Any]],
+) -> None:
+    """Enforce optional user allowlist and shared-guild policy before creating user rows."""
+    settings = get_settings()
+    is_admin = settings.is_admin_discord_user(discord_id)
+    allowed_ids = settings.allowed_discord_user_id_set
+    if allowed_ids and not is_admin and discord_id not in allowed_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This Discord account is not authorized to access Beehive.",
+        )
+
+    if settings.require_bot_guild_for_login and not is_admin:
+        guild_ids = [str(g["id"]) for g in discord_guilds if g.get("id")]
+        has_shared_guild = False
+        if guild_ids:
+            shared = await db.execute(
+                select(DiscordGuild.id)
+                .where(DiscordGuild.discord_guild_id.in_(guild_ids))
+                .limit(1)
+            )
+            has_shared_guild = shared.scalar_one_or_none() is not None
+        if not has_shared_guild:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Join a Discord server connected to Beehive before signing in.",
+            )
+
+
 @router.post("/login", response_model=LoginResponse)
+@limiter.limit("15/minute")
 async def login_with_discord(
-    request: DiscordOAuthRequest,
-    req: Request,
+    request: Request,
+    payload: DiscordOAuthRequest,
     db: AsyncSession = Depends(get_db),
 ):
     """Authenticate with Discord and reconcile guild access in one flow."""
-    discord_user, discord_guilds = await _exchange_discord_code(request)
+    discord_user, discord_guilds = await _exchange_discord_code(payload)
     discord_id = str(discord_user.get("id") or "")
     username = str(discord_user.get("username") or "")
     if not discord_id or not username:
@@ -397,6 +441,8 @@ async def login_with_discord(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Discord account details are incomplete.",
         )
+
+    await _ensure_discord_login_allowed(db, discord_id, discord_guilds)
 
     # Only retain an email that Discord explicitly says it verified. It is never
     # used as an automatic account-linking key.
@@ -410,8 +456,8 @@ async def login_with_discord(
         discord_id=discord_id,
         email=email,
         username=username,
-        ip=get_client_ip(req),
-        user_agent=req.headers.get("user-agent"),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
         display_name=_discord_display_name(discord_user),
     )
     await _sync_discord_avatar(user, discord_user)
@@ -420,13 +466,15 @@ async def login_with_discord(
 
 
 @router.post("/sync")
+@limiter.limit("15/minute")
 async def sync_discord_account(
-    request: DiscordOAuthRequest,
+    request: Request,
+    payload: DiscordOAuthRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
     """Refresh Discord identity and reconcile the complete guild access set."""
-    discord_user, discord_guilds = await _exchange_discord_code(request)
+    discord_user, discord_guilds = await _exchange_discord_code(payload)
     discord_id = str(discord_user.get("id") or "")
     if not discord_id:
         raise HTTPException(

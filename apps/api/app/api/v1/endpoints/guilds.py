@@ -2,7 +2,10 @@
 
 import hashlib
 import hmac
+import json
+import logging
 import time
+import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +14,7 @@ from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.config import get_settings as get_app_settings
 from app.core.exceptions import AuthenticationError
+from app.core.redis import redis_client
 from app.api.v1.deps import (
     get_current_user,
     get_admin_user,
@@ -18,8 +22,10 @@ from app.api.v1.deps import (
 )
 from app.schemas.guild import (
     GuildCreate, GuildUpdate, GuildResponse, GuildAccessCreate, GuildAccessResponse,
-    ServerSettingsUpdate, ServerSettingsResponse, GuildStatsResponse,
+    ServerSettingsUpdate, ServerSettingsResponse, GuildStatsResponse, ActiveGuildResponse,
 )
+
+logger = logging.getLogger(__name__)
 from app.schemas.playlist import PlaylistResponse
 from app.schemas.common import MessageResponse
 from app.services.guild_service import GuildService
@@ -90,6 +96,67 @@ async def my_guilds(
     """List guilds the current user has access to."""
     service = GuildService(db)
     return await service.get_user_guilds(current_user.id)
+
+
+@router.get("/active", response_model=ActiveGuildResponse)
+async def get_active_guild(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return the Discord guild where the user (or bot) is currently connected/active."""
+    service = GuildService(db)
+    accesses = await service.get_user_guilds(current_user.id)
+    allowed_ids = [a.guild.discord_guild_id for a in accesses if a.guild]
+    if not allowed_ids:
+        return ActiveGuildResponse()
+
+    request_id = str(uuid.uuid4())
+    result_key = f"bot_voice_result:{request_id}"
+    ready_key = f"bot_voice_ready:{request_id}"
+    try:
+        subscribers = await redis_client.publish(
+            "bot_voice:request",
+            json.dumps({
+                "request_id": request_id,
+                "discord_user_id": current_user.discord_id,
+                "allowed_guild_ids": allowed_ids,
+            }),
+        )
+        if subscribers >= 1:
+            await redis_client.blpop(ready_key, timeout=2)
+            raw_result = await redis_client.get(result_key)
+            await redis_client.delete(result_key, ready_key)
+            if raw_result:
+                parsed = json.loads(raw_result)
+                matched = parsed.get("discord_guild_id")
+                if isinstance(matched, str) and matched in allowed_ids:
+                    reason = parsed.get("reason")
+                    return ActiveGuildResponse(
+                        discord_guild_id=matched,
+                        source=reason if isinstance(reason, str) else "bot",
+                    )
+    except Exception as exc:
+        logger.warning("Failed live voice guild lookup via bot: %s", exc)
+
+    # Fallback when bot RPC is unavailable: check active Redis player state across allowed guilds.
+    try:
+        state_keys = [f"player_state:{gid}" for gid in allowed_ids]
+        raw_states = await redis_client.mget(state_keys)
+        paused_or_track_match: str | None = None
+        for gid, raw_state in zip(allowed_ids, raw_states):
+            if not raw_state:
+                continue
+            state = json.loads(raw_state)
+            if state.get("isPlaying"):
+                return ActiveGuildResponse(discord_guild_id=gid, source="player_state")
+            if paused_or_track_match is None and state.get("currentTrack"):
+                paused_or_track_match = gid
+        if paused_or_track_match:
+            return ActiveGuildResponse(discord_guild_id=paused_or_track_match, source="player_state")
+    except Exception as exc:
+        logger.warning("Failed Redis fallback active guild lookup: %s", exc)
+
+    return ActiveGuildResponse()
 
 
 @router.get("/{guild_id}", response_model=GuildResponse)

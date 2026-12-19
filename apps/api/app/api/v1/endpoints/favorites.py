@@ -2,10 +2,11 @@
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.rate_limit import limiter
 from app.api.v1.deps import get_current_user
 from app.schemas.favorite import FavoriteCreate, FavoriteResponse
 from app.schemas.common import MessageResponse
@@ -55,14 +56,15 @@ class FavoriteImportRequest(BaseModel):
     url: str
 
 @router.post("/import", response_model=list[FavoriteResponse], status_code=201)
+@limiter.limit("10/minute")
 async def import_favorites(
+    request: Request,
     data: FavoriteImportRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Import tracks from Spotify or YouTube Music into favorites."""
+    """Import tracks from Spotify, YouTube, or YouTube Music into favorites."""
     from app.services.importer import importer
-    from fastapi import HTTPException
     
     try:
         imported_data = await importer.fetch_playlist(data.url)
@@ -72,7 +74,7 @@ async def import_favorites(
     service = FavoriteService(db)
     added_favorites = []
     
-    for track_data in imported_data["tracks"]:
+    for track_data in imported_data["tracks"][:200]:
         try:
             async with db.begin_nested():
                 fav_create = FavoriteCreate(**track_data)

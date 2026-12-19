@@ -4,16 +4,65 @@
 
 import { randomUUID } from 'node:crypto';
 import { Client } from 'discord.js';
-import { Shoukaku, Connectors, Player, LoadType, type LavalinkResponse, type Node, type NodeOption, type Track, type TrackEndEvent, type TrackExceptionEvent } from 'shoukaku';
+import { Shoukaku, Connectors, Player, LoadType, type FilterOptions, type LavalinkResponse, type Node, type NodeOption, type Track, type TrackEndEvent, type TrackExceptionEvent } from 'shoukaku';
 import { config } from '../config';
 import { QueueManager, QueueSnapshot } from './QueueManager';
-import { QueueTrack, GuildPlayerState } from '../types';
+import { FilterPreset, QueueTrack, GuildPlayerState } from '../types';
 import { RedisService } from '../services/RedisService';
+import { AudioCacheService, isPrivateOrLocalHostname } from '../services/AudioCacheService';
+import { getArtworkUrl } from '../utils/helpers';
+
+const FILTER_PRESETS: Record<FilterPreset, FilterOptions | null> = {
+  off: null,
+  bassboost: {
+    equalizer: [
+      { band: 0, gain: 0.25 },
+      { band: 1, gain: 0.2 },
+      { band: 2, gain: 0.12 },
+      { band: 3, gain: 0.05 },
+    ],
+  },
+  nightcore: { timescale: { speed: 1.2, pitch: 1.2, rate: 1.0 } },
+  vaporwave: { timescale: { speed: 0.85, pitch: 0.85, rate: 1.0 } },
+  '8d': { rotation: { rotationHz: 0.2 } },
+  karaoke: { karaoke: { level: 1.0, monoLevel: 1.0, filterBand: 220, filterWidth: 100 } },
+  lofi: { lowPass: { smoothing: 20 } },
+};
 
 const QUEUE_STATE_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_CONSECUTIVE_PLAYBACK_FAILURES = 10;
 const STREAM_START_TIMEOUT_MS = 12_000;
-const PLAYBACK_RECOVERY_BUDGET_MS = 32_000;
+const PLAYBACK_RECOVERY_BUDGET_MS = 55_000;
+const PRELOAD_QUEUE_AHEAD = 15;
+const PRELOAD_CONCURRENCY = 1;
+const PRELOAD_START_DELAY_MS = 1200;
+const PRELOAD_CACHE_TTL_MS = 60 * 60 * 1000;
+const PRELOAD_FAILURE_COOLDOWN_MS = 60 * 1000;
+const PLAYBACK_AUDIO_CACHE_WAIT_MS = 45_000;
+const FAST_AUDIO_CACHE_WAIT_MS = 5000;
+const MAX_IMMEDIATE_CACHE_DURATION_MS = 15 * 60 * 1000;
+const SAFE_SEARCH_PREFIX_RE = /^(ytmsearch|ytsearch|scsearch|bcsearch|spsearch|ymsearch):/i;
+
+function isSafeExternalUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return !isPrivateOrLocalHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isUnsafeLocalIdentifier(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    trimmed.includes('..') ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    /^(file|local):/i.test(trimmed)
+  );
+}
 
 // Lavalink includes the track in exception events in addition to the fields
 // declared by Shoukaku. Older nodes may send just the encoded string.
@@ -51,6 +100,7 @@ function matchesRecording(track: QueueTrack, candidate: Track): boolean {
 interface StreamSubmission {
   id: string;
   encoded: string;
+  localPath?: string;
   started: boolean;
   playing: boolean;
   failed: boolean;
@@ -86,7 +136,33 @@ export class MusicManager {
   private playbackGenerations = new Map<string, number>();
   private guildOperations = new Map<string, Promise<void>>();
   private seekGuards = new Map<string, { targetMs: number; expiresAt: number }>();
+  private preloadPromises = new Map<string, Promise<void>>();
+  private preloadDelayTimers = new Map<string, NodeJS.Timeout>();
+  private preloadDirty = new Set<string>();
+  private preloadCooldownUntil = new WeakMap<QueueTrack, number>();
+  private preloadingTracks = new WeakSet<QueueTrack>();
+  private preloadedLocalAudio = new WeakMap<
+    QueueTrack,
+    { path: string; encoded: string; cachedAt: number; maxDurationMs?: number }
+  >();
+  private readonly audioCache: AudioCacheService;
   private youtubeBlockedUntil: number = 0;
+  private trackAnnounceHandler?: (guildId: string, track: QueueTrack) => Promise<void> | void;
+  private stateChangeHandler?: (guildId: string, state: GuildPlayerState) => Promise<void> | void;
+  private leavingVoiceGuilds = new Set<string>();
+  private bufferingProgress = new Map<string, number>();
+
+  public isLeavingVoice(guildId: string): boolean {
+    return this.leavingVoiceGuilds.has(guildId);
+  }
+
+  public setTrackAnnounceHandler(handler: (guildId: string, track: QueueTrack) => Promise<void> | void): void {
+    this.trackAnnounceHandler = handler;
+  }
+
+  public setStateChangeHandler(handler: (guildId: string, state: GuildPlayerState) => Promise<void> | void): void {
+    this.stateChangeHandler = handler;
+  }
 
   public isYouTubeBlocked(): boolean {
     return Date.now() < this.youtubeBlockedUntil;
@@ -98,9 +174,14 @@ export class MusicManager {
     console.warn(`[Player] YouTube marked as blocked for next 15 minutes (${reason ?? 'bot mitigations'})`);
   }
 
-  constructor(client: Client, redis: RedisService) {
+  constructor(client: Client, redis: RedisService, options?: { audioCache?: AudioCacheService }) {
     this.client = client;
     this.redis = redis;
+    this.audioCache = options?.audioCache ?? new AudioCacheService({
+      cacheDir: config.audioCacheDir,
+      maxFiles: config.audioCacheMaxFiles,
+      maxBytes: config.audioCacheMaxBytes,
+    });
 
     this.nodes = [
       { name: 'local', url: `${config.lavalink.host}:${config.lavalink.port}`, auth: config.lavalink.password, secure: false, group: 'primary' }
@@ -120,9 +201,21 @@ export class MusicManager {
     this.shoukaku.on('ready', (name) => {
       this.clearNodeReconnectTimer(name);
       console.log(`[Lavalink] Node ${name} connected`);
+      for (const guildId of this.queues.keys()) {
+        this.scheduleQueuePreload(guildId);
+      }
     });
     this.shoukaku.on('error', (name, error) => console.error(`[Lavalink] Node ${name} error:`, error));
     this.shoukaku.on('close', (name, code, reason) => console.warn(`[Lavalink] Node ${name} closed (${code}): ${reason}`));
+    this.shoukaku.on('raw', (name, raw) => {
+      if (typeof raw !== 'object' || raw === null) return;
+      const payload = raw as { op?: string; frameStats?: { sent?: number; deficit?: number; nulled?: number } | null };
+      if (payload.op === 'stats' && payload.frameStats && ((payload.frameStats.deficit ?? 0) > 0 || (payload.frameStats.nulled ?? 0) > 0)) {
+        console.warn(
+          `[Lavalink] Node ${name} frameStats: sent=${payload.frameStats.sent ?? 0} nulled=${payload.frameStats.nulled ?? 0} deficit=${payload.frameStats.deficit ?? 0}`
+        );
+      }
+    });
   }
 
   async connectLavalink(): Promise<void> {
@@ -235,21 +328,37 @@ export class MusicManager {
 
   private getDirectPlayableIdentifier(track: QueueTrack): string | null {
     if (this.isSpotifyTrack(track)) return null;
-    if (track.url && /^https?:\/\//i.test(track.url)) {
+    if (track.url && isSafeExternalUrl(track.url)) {
       return track.url;
     }
     if (track.source === 'youtube' && track.identifier && /^[a-zA-Z0-9_-]{11}$/.test(track.identifier)) {
       return `https://www.youtube.com/watch?v=${track.identifier}`;
     }
-    if (track.identifier && /^https?:\/\//i.test(track.identifier)) {
+    if (track.identifier && isSafeExternalUrl(track.identifier)) {
       return track.identifier;
     }
-    if (track.url) return track.url;
+    if (track.url && !isUnsafeLocalIdentifier(track.url) && isSafeExternalUrl(track.url)) return track.url;
     return null;
   }
 
-  private async resolveTrackOnNode(node: Node, attempt: PlaybackAttempt): Promise<string | null> {
-    const track = attempt.track;
+  private isMetadataPreloadFresh(track: QueueTrack): boolean {
+    if (!track.encoded || !track.preloadedAt) return false;
+    if (Date.now() - track.preloadedAt >= PRELOAD_CACHE_TTL_MS) return false;
+    if ((track.preloadedMaxDurationMs ?? undefined) !== track.maxDurationMs) return false;
+    return !track.maxDurationMs || (track.duration > 0 && track.duration <= track.maxDurationMs);
+  }
+
+  private isPreloadFresh(track: QueueTrack): boolean {
+    if (!this.isMetadataPreloadFresh(track)) return false;
+    if (!this.audioCache.isEnabled()) return true;
+    const localEntry = this.preloadedLocalAudio.get(track);
+    if (!localEntry) return false;
+    if (Date.now() - localEntry.cachedAt >= PRELOAD_CACHE_TTL_MS) return false;
+    if ((localEntry.maxDurationMs ?? undefined) !== track.maxDurationMs) return false;
+    return this.audioCache.hasFile(localEntry.path);
+  }
+
+  private buildCandidateIdentifiers(track: QueueTrack): { candidateIdentifiers: string[]; directIdentifier: string | null } {
     const cleanTitle = (track.title || '').trim();
     const cleanAuthor = (
       track.author && track.author !== 'Unknown' && track.author !== 'Unknown Artist'
@@ -296,12 +405,28 @@ export class MusicManager {
 
     addYouTubeCandidates();
     addSoundCloudCandidates();
-    if (!directIdentifier && track.identifier && track.identifier !== cleanTitle) {
+    if (
+      !directIdentifier &&
+      track.identifier &&
+      track.identifier !== cleanTitle &&
+      !isUnsafeLocalIdentifier(track.identifier) &&
+      !/[/\\]/.test(track.identifier)
+    ) {
       addCandidate(track.identifier);
     }
 
+    return { candidateIdentifiers, directIdentifier };
+  }
+
+  private async resolveAndApplyTrack(
+    node: Node,
+    track: QueueTrack,
+    options: { deadline: number; suppressPolicyThrow?: boolean }
+  ): Promise<string | null> {
+    const { candidateIdentifiers, directIdentifier } = this.buildCandidateIdentifiers(track);
+
     for (const identifier of candidateIdentifiers) {
-      if (Date.now() >= attempt.deadline) return null;
+      if (Date.now() >= options.deadline) return null;
       try {
         const result = await node.rest.resolve(identifier);
         const tracks = this.extractSearchTracks(result);
@@ -314,6 +439,9 @@ export class MusicManager {
         if (resolvedTrack?.encoded) {
           const actualDuration = resolvedTrack.info.length ?? 0;
           if (track.maxDurationMs && !fitsDurationLimit(resolvedTrack, track.maxDurationMs)) {
+            if (options.suppressPolicyThrow) {
+              return null;
+            }
             throw new PlaybackPolicyError(
               `Track exceeds this server's ${Math.floor(track.maxDurationMs / 1000)} second duration limit`
             );
@@ -328,18 +456,298 @@ export class MusicManager {
           track.duration = actualDuration;
           track.artworkUrl = resolvedTrack.info.artworkUrl || track.artworkUrl;
           track.source = resolvedTrack.info.sourceName || track.source;
+          track.preloadedAt = Date.now();
+          track.preloadedMaxDurationMs = track.maxDurationMs;
           return resolvedTrack.encoded;
         }
 
-        console.warn(`[Player] Node ${node.name} query "${identifier}" returned no tracks; trying next candidate`);
+        if (!options.suppressPolicyThrow) {
+          console.warn(`[Player] Node ${node.name} query "${identifier}" returned no tracks; trying next candidate`);
+        }
       } catch (error) {
         if (error instanceof PlaybackPolicyError) throw error;
-        console.warn(`[Player] Node ${node.name} failed to resolve query "${identifier}":`, error);
+        if (!options.suppressPolicyThrow) {
+          console.warn(`[Player] Node ${node.name} failed to resolve query "${identifier}":`, error);
+        }
       }
     }
 
     // Encoded tracks are useful for sources that do not expose a resolvable URI.
     return track.maxDurationMs ? null : track.encoded ?? null;
+  }
+
+  private async resolveLocalCacheOnNode(node: Node, track: QueueTrack, cachedPath: string): Promise<string | null> {
+    if (!this.audioCache.hasFile(cachedPath)) return null;
+    try {
+      const result = await node.rest.resolve(cachedPath);
+      if (result?.loadType !== LoadType.TRACK || !result.data.encoded) return null;
+
+      if (!track.duration && result.data.info.length > 0) {
+        track.duration = result.data.info.length;
+      }
+      if (track.maxDurationMs && track.duration > track.maxDurationMs) {
+        return null;
+      }
+
+      const localEncoded = result.data.encoded;
+      this.preloadedLocalAudio.set(track, {
+        path: cachedPath,
+        encoded: localEncoded,
+        cachedAt: Date.now(),
+        maxDurationMs: track.maxDurationMs,
+      });
+      if (!track.encoded) track.encoded = localEncoded;
+      track.preloadedAt = Date.now();
+      track.preloadedMaxDurationMs = track.maxDurationMs;
+      return localEncoded;
+    } catch (error) {
+      console.warn(`[AudioCache] Failed to resolve cached file on node ${node.name}:`, error);
+      return null;
+    }
+  }
+
+  private hasLocalAudioReadySync(track: QueueTrack): boolean {
+    if (!this.audioCache.isEnabled()) {
+      return this.isMetadataPreloadFresh(track);
+    }
+    const localEntry = this.preloadedLocalAudio.get(track);
+    if (localEntry && this.audioCache.hasFile(localEntry.path)) return true;
+    return this.audioCache.findCachedFile(track) !== null;
+  }
+
+  private setBufferingProgress(guildId: string, progress: number | null): void {
+    if (progress === null) {
+      this.bufferingProgress.delete(guildId);
+    } else {
+      this.bufferingProgress.set(guildId, Math.max(0, Math.min(100, Math.round(progress))));
+    }
+  }
+
+  private async resolveTrackOnNode(
+    guildId: string,
+    node: Node,
+    attempt: PlaybackAttempt
+  ): Promise<{ encoded: string; localPath?: string } | null> {
+    const track = attempt.track;
+    const trackKey = track.identifier ? `${track.source}:${track.identifier}` : track.encoded;
+
+    if (this.audioCache.isEnabled()) {
+      const localEntry = this.preloadedLocalAudio.get(track);
+      if (
+        localEntry &&
+        this.audioCache.hasFile(localEntry.path) &&
+        !attempt.triedTracks.has(`local:${localEntry.path}`) &&
+        !attempt.triedTracks.has(localEntry.encoded) &&
+        (!track.maxDurationMs || (track.duration > 0 && track.duration <= track.maxDurationMs))
+      ) {
+        return { encoded: localEntry.encoded, localPath: localEntry.path };
+      }
+
+      const diskPath = this.audioCache.findCachedFile(track);
+      const durationVerified = !track.maxDurationMs || (track.duration > 0 && track.duration <= track.maxDurationMs);
+      if (diskPath && durationVerified && !attempt.triedTracks.has(`local:${diskPath}`)) {
+        const localEncoded = await this.resolveLocalCacheOnNode(node, track, diskPath);
+        if (!this.isCurrentAttempt(guildId, attempt)) return null;
+        if (localEncoded && !attempt.triedTracks.has(localEncoded)) {
+          return { encoded: localEncoded, localPath: diskPath };
+        }
+      }
+    }
+
+    const preloadedUntried = this.isMetadataPreloadFresh(track)
+      && !(trackKey && attempt.triedTracks.has(trackKey))
+      && !(track.encoded && attempt.triedTracks.has(track.encoded));
+    const metadataEncoded = preloadedUntried
+      ? track.encoded!
+      : await this.resolveAndApplyTrack(node, track, { deadline: attempt.deadline });
+    if (!metadataEncoded || !this.isCurrentAttempt(guildId, attempt)) return null;
+
+    if (this.audioCache.isEnabled()) {
+      const diskPathAfterResolve = this.audioCache.findCachedFile(track);
+      if (diskPathAfterResolve && !attempt.triedTracks.has(`local:${diskPathAfterResolve}`)) {
+        const localEncoded = await this.resolveLocalCacheOnNode(node, track, diskPathAfterResolve);
+        if (!this.isCurrentAttempt(guildId, attempt)) return null;
+        if (localEncoded && !attempt.triedTracks.has(localEncoded)) {
+          return { encoded: localEncoded, localPath: diskPathAfterResolve };
+        }
+      }
+
+      const canWaitForCache = (!track.duration || track.duration <= MAX_IMMEDIATE_CACHE_DURATION_MS)
+        && Date.now() + 1500 < attempt.deadline
+        && !attempt.triedTracks.has(`local-wait:${track.identifier || track.url}`);
+      if (canWaitForCache) {
+        attempt.triedTracks.add(`local-wait:${track.identifier || track.url}`);
+        if (this.bufferingProgress.has(guildId)) {
+          this.setBufferingProgress(guildId, 10);
+          void this.publishState(guildId);
+        }
+
+        let lastPercent = 10;
+        let lastPublishAt = Date.now();
+        const onProgress = (rawPct: number) => {
+          if (!this.isCurrentAttempt(guildId, attempt) || !this.bufferingProgress.has(guildId)) return;
+          const scaled = Math.max(10, Math.min(95, 10 + Math.round(rawPct * 0.85)));
+          const now = Date.now();
+          if (scaled - lastPercent >= 4 || (scaled > lastPercent && now - lastPublishAt >= 250)) {
+            lastPercent = scaled;
+            lastPublishAt = now;
+            this.setBufferingProgress(guildId, scaled);
+            void this.publishState(guildId);
+          }
+        };
+
+        const preloadMode = this.getQueue(guildId).preloadMode;
+        const cacheWaitMs = preloadMode ? PLAYBACK_AUDIO_CACHE_WAIT_MS : FAST_AUDIO_CACHE_WAIT_MS;
+        const downloadedPath = await Promise.race([
+          this.audioCache.ensureCached(track, preloadMode ? onProgress : undefined),
+          this.sleep(cacheWaitMs).then(() => null),
+        ]);
+        if (!this.isCurrentAttempt(guildId, attempt)) return null;
+        if (downloadedPath && !attempt.triedTracks.has(`local:${downloadedPath}`)) {
+          if (this.bufferingProgress.has(guildId)) {
+            this.setBufferingProgress(guildId, 98);
+            void this.publishState(guildId);
+          }
+          const localEncoded = await this.resolveLocalCacheOnNode(node, track, downloadedPath);
+          if (!this.isCurrentAttempt(guildId, attempt)) return null;
+          if (localEncoded && !attempt.triedTracks.has(localEncoded)) {
+            return { encoded: localEncoded, localPath: downloadedPath };
+          }
+        }
+      }
+    }
+
+    return { encoded: metadataEncoded };
+  }
+
+  private clearPreloadDelayTimer(guildId: string): void {
+    const timer = this.preloadDelayTimers.get(guildId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.preloadDelayTimers.delete(guildId);
+  }
+
+  public scheduleQueuePreload(guildId: string, delayMs: number = 0): void {
+    if (this.preloadPromises.has(guildId)) {
+      this.preloadDirty.add(guildId);
+      return;
+    }
+
+    if (delayMs > 0) {
+      this.clearPreloadDelayTimer(guildId);
+      const timer = setTimeout(() => {
+        this.preloadDelayTimers.delete(guildId);
+        if (this.queues.has(guildId)) {
+          this.scheduleQueuePreload(guildId, 0);
+        }
+      }, delayMs);
+      timer.unref?.();
+      this.preloadDelayTimers.set(guildId, timer);
+      return;
+    }
+
+    this.clearPreloadDelayTimer(guildId);
+    const job = this.runQueuePreloadLoop(guildId).finally(() => {
+      if (this.preloadPromises.get(guildId) === job) {
+        this.preloadPromises.delete(guildId);
+      }
+    });
+    this.preloadPromises.set(guildId, job);
+  }
+
+  public async preloadQueue(guildId: string): Promise<void> {
+    this.scheduleQueuePreload(guildId);
+    while (this.preloadPromises.has(guildId)) {
+      await this.preloadPromises.get(guildId)?.catch(() => undefined);
+    }
+  }
+
+  private async runQueuePreloadLoop(guildId: string): Promise<void> {
+    try {
+      do {
+        this.preloadDirty.delete(guildId);
+        const updated = await this.preloadNextTracks(guildId);
+        if (updated && this.queues.has(guildId)) {
+          await this.publishState(guildId).catch(() => undefined);
+        }
+      } while (this.preloadDirty.has(guildId) && this.queues.has(guildId));
+    } catch (error) {
+      console.warn(`[Preload] Unexpected preload loop error for guild ${guildId}:`, error);
+    }
+  }
+
+  private async preloadNextTracks(guildId: string): Promise<boolean> {
+    const queue = this.queues.get(guildId);
+    if (!queue || queue.tracks.length === 0) return false;
+    if (this.getConnectedNodes().length === 0) return false;
+
+    const now = Date.now();
+    const targets = queue.tracks
+      .slice(0, PRELOAD_QUEUE_AHEAD)
+      .filter((track) => {
+        if (this.isPreloadFresh(track) || this.preloadingTracks.has(track)) return false;
+        const cooldown = this.preloadCooldownUntil.get(track);
+        return cooldown === undefined || now >= cooldown;
+      });
+    if (targets.length === 0) return false;
+
+    let cursor = 0;
+    let updated = false;
+    let audioCachedCount = 0;
+    const workerCount = Math.min(PRELOAD_CONCURRENCY, targets.length);
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const track = targets[cursor++];
+        if (!track || !this.queues.has(guildId)) return;
+        const node = this.getConnectedNodes()[0];
+        if (!node) return;
+        if (this.isPreloadFresh(track) || this.preloadingTracks.has(track)) continue;
+
+        this.preloadingTracks.add(track);
+        try {
+          let encoded: string | null = this.isMetadataPreloadFresh(track) ? track.encoded ?? null : null;
+          if (!encoded) {
+            encoded = await this.resolveAndApplyTrack(node, track, {
+              deadline: Date.now() + 15_000,
+              suppressPolicyThrow: true,
+            });
+            if (encoded && track.preloadedAt) updated = true;
+          }
+
+          if (!encoded || !track.preloadedAt) {
+            this.preloadCooldownUntil.set(track, Date.now() + PRELOAD_FAILURE_COOLDOWN_MS);
+            continue;
+          }
+
+          if (this.audioCache.isEnabled()) {
+            const cachedPath = await this.audioCache.ensureCached(track);
+            const activeNode = this.getConnectedNodes()[0] ?? node;
+            const localEncoded = cachedPath
+              ? await this.resolveLocalCacheOnNode(activeNode, track, cachedPath)
+              : null;
+            if (localEncoded) {
+              audioCachedCount++;
+              updated = true;
+            } else {
+              this.preloadCooldownUntil.set(track, Date.now() + PRELOAD_FAILURE_COOLDOWN_MS);
+            }
+          }
+        } catch {
+          this.preloadCooldownUntil.set(track, Date.now() + PRELOAD_FAILURE_COOLDOWN_MS);
+        } finally {
+          this.preloadingTracks.delete(track);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (updated) {
+      console.log(
+        `[Preload] Preloaded upcoming tracks in guild ${guildId} (window=${PRELOAD_QUEUE_AHEAD}, audioCached=${audioCachedCount})`
+      );
+    }
+    return updated;
   }
 
   private getPlaybackNodes(player: Player, excludedNodes: Set<string> = new Set()): Node[] {
@@ -386,9 +794,9 @@ export class MusicManager {
     for (const node of nodes) {
       if (!this.isCurrentAttempt(guildId, attempt)) return false;
       attempt.triedNodes.add(node.name);
-      let encoded: string | null;
+      let resolved: { encoded: string; localPath?: string } | null;
       try {
-        encoded = await this.resolveTrackOnNode(node, attempt);
+        resolved = await this.resolveTrackOnNode(guildId, node, attempt);
       } catch (error) {
         if (error instanceof PlaybackPolicyError) {
           await this.advanceAfterPlaybackFailure(guildId, attempt);
@@ -396,7 +804,7 @@ export class MusicManager {
         throw error;
       }
       if (!this.isCurrentAttempt(guildId, attempt)) return false;
-      if (!encoded) continue;
+      if (!resolved) continue;
 
       try {
         if (player.node.name !== node.name) {
@@ -416,8 +824,9 @@ export class MusicManager {
           }
         }
 
-        await this.submitStream(guildId, player, attempt, encoded);
+        await this.submitStream(guildId, player, attempt, resolved.encoded, resolved.localPath);
         if (!this.isCurrentAttempt(guildId, attempt)) return false;
+        this.setBufferingProgress(guildId, null);
         console.log(`[Player] Sent ${attempt.track.title} to node ${node.name} in guild ${guildId}`);
         await this.publishState(guildId);
         return true;
@@ -429,11 +838,31 @@ export class MusicManager {
     return false;
   }
 
-  private async submitStream(guildId: string, player: Player, attempt: PlaybackAttempt, encoded: string): Promise<void> {
-    clearTimeout(attempt.stream?.timer);
-    const stream: StreamSubmission = { id: randomUUID(), encoded, started: false, playing: false, failed: false };
+  private releaseStreamResources(stream?: StreamSubmission): void {
+    if (!stream) return;
+    clearTimeout(stream.timer);
+    if (stream.localPath) {
+      this.audioCache.markInUse(stream.localPath, false);
+    }
+  }
+
+  private async submitStream(
+    guildId: string,
+    player: Player,
+    attempt: PlaybackAttempt,
+    encoded: string,
+    localPath?: string
+  ): Promise<void> {
+    this.releaseStreamResources(attempt.stream);
+    const stream: StreamSubmission = { id: randomUUID(), encoded, localPath, started: false, playing: false, failed: false };
     attempt.stream = stream;
-    attempt.triedTracks.add(attempt.track.identifier ? `${attempt.track.source}:${attempt.track.identifier}` : encoded);
+    attempt.triedTracks.add(encoded);
+    if (localPath) {
+      attempt.triedTracks.add(`local:${localPath}`);
+      this.audioCache.markInUse(localPath, true);
+    } else if (attempt.track.identifier) {
+      attempt.triedTracks.add(`${attempt.track.source}:${attempt.track.identifier}`);
+    }
     this.seekGuards.delete(guildId);
     await player.playTrack({
       track: { encoded, userData: { playId: stream.id } },
@@ -484,17 +913,27 @@ export class MusicManager {
     if (!stream || stream.failed || stream.playing) return;
     clearTimeout(stream.timer);
     stream.playing = true;
+    this.setBufferingProgress(guildId, null);
     attempt.settle(true);
     this.consecutivePlaybackFailures.delete(guildId);
     if (!attempt.announced) {
       attempt.announced = true;
       await this.publishTrackStart(guildId, attempt.track);
+      if (this.trackAnnounceHandler) {
+        void Promise.resolve(this.trackAnnounceHandler(guildId, attempt.track)).catch((err) => {
+          console.warn(`[Player] Track announce failed for guild ${guildId}:`, err);
+        });
+      }
     }
   }
 
   private failStream(guildId: string, player: Player, attempt: PlaybackAttempt, stream: StreamSubmission): void {
     if (!this.isCurrentAttempt(guildId, attempt) || attempt.stream !== stream || stream.failed) return;
-    clearTimeout(stream.timer);
+    this.releaseStreamResources(stream);
+    if (stream.localPath) {
+      this.preloadedLocalAudio.delete(attempt.track);
+      this.audioCache.removeFile(stream.localPath);
+    }
     if (stream.playing) attempt.deadline = Date.now() + PLAYBACK_RECOVERY_BUDGET_MS;
     stream.failed = true;
     stream.playing = false;
@@ -526,7 +965,8 @@ export class MusicManager {
   private async advanceAfterPlaybackFailure(guildId: string, attempt: PlaybackAttempt): Promise<boolean> {
     if (!this.isCurrentAttempt(guildId, attempt)) return false;
 
-    clearTimeout(attempt.stream?.timer);
+    this.releaseStreamResources(attempt.stream);
+    this.setBufferingProgress(guildId, null);
     attempt.settle(false);
     this.playbackAttempts.delete(guildId);
     const failures = (this.consecutivePlaybackFailures.get(guildId) ?? 0) + 1;
@@ -697,7 +1137,7 @@ export class MusicManager {
     }
 
     if (data.reason === 'stopped') {
-      clearTimeout(attempt.stream?.timer);
+      this.releaseStreamResources(attempt.stream);
       attempt.settle(false);
       if (this.playbackAttempts.get(guildId) === attempt) {
         this.playbackAttempts.delete(guildId);
@@ -711,7 +1151,7 @@ export class MusicManager {
 
     if (data.reason !== 'finished') return;
 
-    clearTimeout(attempt.stream?.timer);
+    this.releaseStreamResources(attempt.stream);
     attempt.settle(true);
     if (this.playbackAttempts.get(guildId) === attempt) {
       this.playbackAttempts.delete(guildId);
@@ -721,9 +1161,70 @@ export class MusicManager {
     if (nextTrack) {
       const generation = this.nextPlaybackGeneration(guildId);
       await this.playTrackLocked(guildId, nextTrack, generation);
+    } else if (queue.autoplay) {
+      const autoTrack = await this.resolveAutoplayTrack(queue);
+      if (autoTrack) {
+        const generation = this.nextPlaybackGeneration(guildId);
+        await this.playTrackLocked(guildId, autoTrack, generation);
+        return;
+      }
+      await this.publishState(guildId);
     } else {
       await this.publishState(guildId);
     }
+  }
+
+  private async resolveAutoplayTrack(queue: QueueManager): Promise<QueueTrack | null> {
+    const seed = queue.history.at(-1);
+    if (!seed) return null;
+
+    const recentIds = new Set(
+      queue.history.slice(-20).flatMap((t) => [t.identifier, t.url]).filter(Boolean)
+    );
+    const ytId = /^[a-zA-Z0-9_-]{11}$/.test(seed.identifier) ? seed.identifier : null;
+    const queries = ytId
+      ? [
+          `https://www.youtube.com/watch?v=${ytId}&list=RD${ytId}`,
+          `ytmsearch:${seed.author && seed.author !== 'Unknown' ? seed.author : seed.title}`,
+        ]
+      : [`ytmsearch:${seed.author && seed.author !== 'Unknown' ? `${seed.author} mix` : seed.title}`];
+
+    for (const query of queries) {
+      try {
+        const res = await this.resolveWithFallback(query);
+        const candidates = this.extractSearchTracks(res);
+        const picked = candidates.find((candidate) => {
+          const id = candidate.info.identifier;
+          const uri = candidate.info.uri;
+          if (!id || recentIds.has(id) || (uri && recentIds.has(uri))) return false;
+          if (seed.maxDurationMs && (candidate.info.isStream || candidate.info.length > seed.maxDurationMs)) {
+            return false;
+          }
+          return true;
+        });
+        if (picked) {
+          return {
+            encoded: picked.encoded,
+            title: picked.info.title,
+            author: picked.info.author || 'Unknown Artist',
+            url: picked.info.uri || picked.info.identifier,
+            identifier: picked.info.identifier,
+            duration: picked.info.length,
+            artworkUrl: getArtworkUrl({
+              artworkUrl: picked.info.artworkUrl,
+              sourceName: picked.info.sourceName,
+              identifier: picked.info.identifier,
+            }),
+            source: picked.info.sourceName || 'youtube',
+            requestedBy: 'Autoplay',
+            maxDurationMs: seed.maxDurationMs,
+          };
+        }
+      } catch (error) {
+        console.warn(`[Autoplay] Failed query "${query}":`, error);
+      }
+    }
+    return null;
   }
 
   private async waitForConnectedNode(timeoutMs: number): Promise<boolean> {
@@ -761,11 +1262,12 @@ export class MusicManager {
     this.nextPlaybackGeneration(guildId);
     const existing = this.playbackAttempts.get(guildId);
     if (existing) {
-      clearTimeout(existing.stream?.timer);
+      this.releaseStreamResources(existing.stream);
       existing.settle(false);
       this.playbackAttempts.delete(guildId);
     }
     this.seekGuards.delete(guildId);
+    this.setBufferingProgress(guildId, null);
   }
 
   private runGuildOperation<T>(guildId: string, operation: () => Promise<T>): Promise<T> {
@@ -818,6 +1320,7 @@ export class MusicManager {
         const queue = QueueManager.fromSnapshot(snapshot);
         this.queues.set(guildId, queue);
         await this.publishState(guildId);
+        this.scheduleQueuePreload(guildId);
         console.log(`[Queue] Restored ${queue.length} queued track(s) for guild ${guildId}`);
       } catch (error) {
         console.error(`[Queue] Failed to restore queue for guild ${guildId}:`, error);
@@ -863,7 +1366,10 @@ export class MusicManager {
       if (activeChannelId && activeChannelId !== channelId) {
         throw new Error('The bot is already active in another voice channel');
       }
-      await player.setGlobalVolume(this.getQueue(guildId).volume);
+      const targetVolume = this.getQueue(guildId).volume;
+      if (player.volume !== targetVolume) {
+        await player.setGlobalVolume(targetVolume);
+      }
       return player;
     }
 
@@ -1046,8 +1552,11 @@ export class MusicManager {
     await this.connectLavalink();
 
     const trimmed = query.trim();
-    const hasSearchPrefix = /^(ytmsearch|ytsearch|scsearch|bcsearch|spsearch|ymsearch):/i.test(trimmed);
-    const isPlainTextQuery = !/^https?:\/\//i.test(trimmed) && !hasSearchPrefix;
+    if (!trimmed || isUnsafeLocalIdentifier(trimmed)) {
+      return undefined;
+    }
+    const hasSearchPrefix = SAFE_SEARCH_PREFIX_RE.test(trimmed);
+    const isPlainTextQuery = !isSafeExternalUrl(trimmed) && !hasSearchPrefix;
     if (isPlainTextQuery && source === 'ytmsearch') {
       const [ytmRes, ytRes] = await Promise.allSettled([
         this.resolveWithFallback(`ytmsearch:${trimmed}`),
@@ -1108,6 +1617,7 @@ export class MusicManager {
           throw new Error(`Queue limit is ${queue.maxSize} tracks`);
         }
         if (!wasIdle) {
+          this.scheduleQueuePreload(guildId);
           await this.publishState(guildId);
           return true;
         }
@@ -1167,7 +1677,7 @@ export class MusicManager {
 
     const previousAttempt = this.playbackAttempts.get(guildId);
     if (previousAttempt) {
-      clearTimeout(previousAttempt.stream?.timer);
+      this.releaseStreamResources(previousAttempt.stream);
       previousAttempt.settle(false);
     }
 
@@ -1188,6 +1698,18 @@ export class MusicManager {
     };
     this.playbackAttempts.set(guildId, attempt);
 
+    if (queue.preloadMode && !this.hasLocalAudioReadySync(track)) {
+      if (previousAttempt?.stream || player.track) {
+        await player.stopTrack().catch(() => undefined);
+        player.track = null;
+        player.position = 0;
+      }
+      this.setBufferingProgress(guildId, 0);
+      await this.publishState(guildId);
+    } else {
+      this.setBufferingProgress(guildId, null);
+    }
+
     const started = await this.startTrackOnAvailableNode(
       guildId,
       player,
@@ -1197,6 +1719,7 @@ export class MusicManager {
     if (!started) {
       return this.advanceAfterPlaybackFailure(guildId, attempt);
     }
+    this.scheduleQueuePreload(guildId, PRELOAD_START_DELAY_MS);
     return true;
   }
 
@@ -1258,6 +1781,15 @@ export class MusicManager {
   async setLoopMode(guildId: string, mode: 'off' | 'track' | 'queue'): Promise<void> {
     await this.runGuildOperation(guildId, async () => {
       this.getQueue(guildId).loopMode = mode;
+      if (mode === 'queue') this.scheduleQueuePreload(guildId);
+      await this.publishState(guildId);
+    });
+  }
+
+  async setPreloadMode(guildId: string, enabled: boolean): Promise<void> {
+    await this.runGuildOperation(guildId, async () => {
+      this.getQueue(guildId).preloadMode = enabled;
+      if (enabled) this.scheduleQueuePreload(guildId);
       await this.publishState(guildId);
     });
   }
@@ -1265,13 +1797,59 @@ export class MusicManager {
   async shuffleQueue(guildId: string): Promise<void> {
     await this.runGuildOperation(guildId, async () => {
       this.getQueue(guildId).shuffle();
+      this.scheduleQueuePreload(guildId);
       await this.publishState(guildId);
+    });
+  }
+
+  async setAutoplay(guildId: string, enabled: boolean): Promise<boolean> {
+    return this.runGuildOperation(guildId, async () => {
+      const queue = this.getQueue(guildId);
+      queue.autoplay = enabled;
+      await this.publishState(guildId);
+      return queue.autoplay;
+    });
+  }
+
+  async removeDuplicates(guildId: string): Promise<number> {
+    return this.runGuildOperation(guildId, async () => {
+      const queue = this.getQueue(guildId);
+      const removed = queue.removeDuplicates();
+      if (removed > 0) {
+        this.scheduleQueuePreload(guildId);
+        await this.publishState(guildId);
+      }
+      return removed;
+    });
+  }
+
+  async setFilterPreset(guildId: string, preset: FilterPreset): Promise<boolean> {
+    return this.runGuildOperation(guildId, async () => {
+      const player = this.shoukaku.players.get(guildId);
+      const queue = this.getQueue(guildId);
+      if (!player || !queue.current) return false;
+
+      const wasPaused = player.paused;
+      const options = FILTER_PRESETS[preset];
+      if (!options) {
+        await player.clearFilters();
+      } else {
+        await player.setFilters(options);
+      }
+      if (wasPaused) {
+        player.paused = true;
+      }
+      queue.activeFilter = preset;
+      await this.publishState(guildId);
+      return true;
     });
   }
 
   async clearQueue(guildId: string): Promise<void> {
     await this.runGuildOperation(guildId, async () => {
       this.getQueue(guildId).clear();
+      this.clearPreloadDelayTimer(guildId);
+      this.preloadDirty.delete(guildId);
       await this.publishState(guildId);
     });
   }
@@ -1280,6 +1858,7 @@ export class MusicManager {
     return this.runGuildOperation(guildId, async () => {
       const removed = this.getQueue(guildId).remove(index, expectedId);
       if (!removed) return false;
+      this.scheduleQueuePreload(guildId);
       await this.publishState(guildId);
       return true;
     });
@@ -1289,6 +1868,7 @@ export class MusicManager {
     return this.runGuildOperation(guildId, async () => {
       const moved = this.getQueue(guildId).move(from, to, sourceId, targetId);
       if (!moved) return false;
+      this.scheduleQueuePreload(guildId);
       await this.publishState(guildId);
       return true;
     });
@@ -1300,6 +1880,8 @@ export class MusicManager {
 
   private async stopLocked(guildId: string): Promise<void> {
     this.invalidatePlayback(guildId);
+    this.clearPreloadDelayTimer(guildId);
+    this.preloadDirty.delete(guildId);
     this.consecutivePlaybackFailures.delete(guildId);
     this.getQueue(guildId).reset();
 
@@ -1309,10 +1891,17 @@ export class MusicManager {
   }
 
   async disconnect(guildId: string): Promise<void> {
-    await this.stop(guildId);
-    await this.shoukaku.leaveVoiceChannel(guildId);
-    this.queues.delete(guildId);
-    this.seekGuards.delete(guildId);
+    this.leavingVoiceGuilds.add(guildId);
+    try {
+      await this.stop(guildId);
+      await this.shoukaku.leaveVoiceChannel(guildId);
+      this.queues.delete(guildId);
+      this.clearPreloadDelayTimer(guildId);
+      this.preloadDirty.delete(guildId);
+      this.seekGuards.delete(guildId);
+    } finally {
+      this.leavingVoiceGuilds.delete(guildId);
+    }
   }
 
   async setVolume(guildId: string, volume: number): Promise<boolean> {
@@ -1378,15 +1967,22 @@ export class MusicManager {
   getState(guildId: string): GuildPlayerState {
     const queue = this.getQueue(guildId);
     const player = this.shoukaku.players.get(guildId);
+    const bufferedPct = this.bufferingProgress.get(guildId);
+    const isBuffering = bufferedPct !== undefined && queue.current !== null;
 
     return {
       guildId,
-      isPlaying: player ? !player.paused && queue.current !== null : false,
+      isPlaying: !isBuffering && player ? !player.paused && queue.current !== null : false,
       isPaused: player?.paused || false,
+      isBuffering,
+      bufferProgress: isBuffering ? bufferedPct : queue.current ? 100 : 0,
+      preloadMode: queue.preloadMode,
       currentTrack: queue.current,
       positionMs: player?.position || 0,
       volume: queue.volume,
       loopMode: queue.loopMode,
+      autoplay: queue.autoplay,
+      activeFilter: queue.activeFilter,
       queue: queue.tracks,
     };
   }
@@ -1394,6 +1990,11 @@ export class MusicManager {
   async publishState(guildId: string): Promise<void> {
     const state = this.getState(guildId);
     const serialized = JSON.stringify(state);
+    if (this.stateChangeHandler) {
+      Promise.resolve(this.stateChangeHandler(guildId, state)).catch((err) => {
+        console.error('[MusicManager] stateChangeHandler error:', err);
+      });
+    }
     try {
       await Promise.all([
         this.persistQueue(guildId),

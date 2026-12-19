@@ -10,7 +10,6 @@ import { Icon } from '@/components/icons';
 import { useGuilds } from '@/context/GuildContext';
 import { FallbackImage } from '@/components/FallbackImage';
 import { usePlayer } from '@/context/PlayerContext';
-import { BackgroundWaveform } from '@/components/BackgroundWaveform';
 
 type DisplayPlaylist = Omit<PlaylistDetail, 'id'> & { id: number | string };
 
@@ -41,6 +40,24 @@ function shuffleArray<T>(items: T[]): T[] {
   return result;
 }
 
+function isPlaylistImportUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+    const host = parsed.hostname.toLowerCase();
+    if ((host === 'open.spotify.com' || host === 'spotify.com') && parsed.pathname.includes('playlist')) {
+      return true;
+    }
+    if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(host)) {
+      return Boolean(parsed.searchParams.get('list')?.trim());
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 function PlaylistsContent() {
   const [personalPlaylists, setPersonalPlaylists] = useState<PlaylistSummary[]>([]);
   const [serverPlaylists, setServerPlaylists] = useState<PlaylistSummary[]>([]);
@@ -50,7 +67,6 @@ function PlaylistsContent() {
   const [newName, setNewName] = useState('');
   const [importUrl, setImportUrl] = useState('');
   const [importing, setImporting] = useState(false);
-  const [showMainDropdown, setShowMainDropdown] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const { guilds, selectedGuild } = useGuilds();
@@ -122,11 +138,52 @@ function PlaylistsContent() {
     return () => { active = false; };
   }, [savedId, detailRevision]);
 
+  const runPlaylistImport = async (rawUrl: string) => {
+    const cleanUrl = rawUrl.trim();
+    if (!cleanUrl) return;
+    setImporting(true);
+
+    try {
+      if (savedId !== null) {
+        await api.post(`/playlists/${savedId}/import`, { url: cleanUrl });
+        reloadDetail();
+      } else {
+        const payload: ImportPlaylistPayload = { url: cleanUrl, playlist_type: activeTab };
+        if (activeTab === 'server') {
+          const g = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
+          if (!g || !g.guild_id) {
+            alert("Cannot import server playlist: no server selected.");
+            return;
+          }
+          payload.owner_guild_id = g.guild_id;
+        }
+        const p = await api.post<PlaylistSummary>('/playlists/import', payload);
+        router.push(`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`);
+      }
+
+      setImportUrl('');
+      setNewName('');
+      setShowImportModal(false);
+      setShowCreate(false);
+      reloadList();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err, "Failed to import playlist."));
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const createPlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    const trimmedName = newName.trim();
+    if (!trimmedName) return;
 
-    const payload: CreatePlaylistPayload = { name: newName, playlist_type: activeTab };
+    if (isPlaylistImportUrl(trimmedName)) {
+      await runPlaylistImport(trimmedName);
+      return;
+    }
+
+    const payload: CreatePlaylistPayload = { name: trimmedName, playlist_type: activeTab };
 
     if (activeTab === 'server') {
       const g = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
@@ -149,41 +206,11 @@ function PlaylistsContent() {
 
   const importPlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importUrl.trim()) return;
-    setImporting(true);
-
-    try {
-      if (savedId !== null) {
-        await api.post(`/playlists/${savedId}/import`, { url: importUrl });
-        reloadDetail();
-      } else {
-        const payload: ImportPlaylistPayload = { url: importUrl, playlist_type: activeTab };
-        if (activeTab === 'server') {
-          const g = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
-          if (!g || !g.guild_id) {
-            alert("Cannot import server playlist: no server selected.");
-            setImporting(false);
-            return;
-          }
-          payload.owner_guild_id = g.guild_id;
-        }
-        const p = await api.post<PlaylistSummary>('/playlists/import', payload);
-        router.push(`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`);
-      }
-
-      setImportUrl('');
-      setShowImportModal(false);
-      reloadList();
-    } catch (err: unknown) {
-      alert(getErrorMessage(err, "Failed to import playlist."));
-    } finally {
-      setImporting(false);
-    }
+    await runPlaylistImport(importUrl);
   };
 
   const { state } = usePlayer();
   const track = state?.current_track;
-  const isPlaying = !!(state && state.is_playing && !state.is_paused);
   const queue = state?.queue;
 
   const mix = useMemo<DisplayPlaylist | null>(() => {
@@ -229,10 +256,10 @@ function PlaylistsContent() {
     return `${m}:${(s % 60).toString().padStart(2, '0')}`;
   };
 
-  const handlePlay = async (track: PlaylistTrack, action: 'play' | 'queue', trackIndex?: number) => {
+  const handlePlay = async (track: PlaylistTrack, action: 'play' | 'queue' | 'play-from', trackIndex?: number) => {
     if (!selectedGuild) return alert("Please select a server at the top right.");
     try {
-      if (action === 'queue' || trackIndex === undefined || !selectedPlaylist?.tracks) {
+      if (action !== 'play-from' || trackIndex === undefined || !selectedPlaylist?.tracks) {
         await api.post('/player/play', {
           guild_id: selectedGuild,
           track: {
@@ -244,7 +271,7 @@ function PlaylistsContent() {
             artwork_url: track.artwork_url,
             source: track.source || (track.track_url.includes('spotify') ? 'spotify' : 'youtube'),
           },
-          action,
+          action: action === 'queue' ? 'queue' : 'play',
         });
       } else {
         // Start from clicked track and queue the rest of the playlist
@@ -342,13 +369,9 @@ function PlaylistsContent() {
   const displayedPlaylists = activeTab === 'personal' ? personalPlaylists : serverPlaylists;
 
   return (
-    <div className="absolute top-6 bottom-6 left-6 right-6 flex justify-center pointer-events-none animate-fade-in">
-      <div className="w-full max-w-[1800px] h-full pointer-events-auto overflow-hidden rounded-[28px] bg-black text-white shadow-2xl ring-1 ring-white/10 flex flex-col relative">
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(4,120,87,0.25),_transparent_34%),radial-gradient(circle_at_top_right,_rgba(3,105,161,0.15),_transparent_30%),linear-gradient(180deg,_#111111_0%,_#050505_42%,_#000_100%)]" />
-
-        <div className="relative z-10 flex flex-1 min-h-0 flex-col">
-          <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-            <section className="min-h-0 flex-1 overflow-y-auto rounded-[22px] bg-[#121212]/90 relative">
+    <div className="absolute top-2 bottom-2 left-2 right-2 flex justify-center pointer-events-none animate-fade-in">
+      <div className="w-full h-full pointer-events-auto text-white flex min-h-0 flex-1 flex-col gap-2">
+            <section className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden rounded-lg bg-[#121212] relative">
 
               {loadError ? (
                 <div className="relative z-20 m-4 flex items-center justify-between gap-4 rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200">
@@ -357,160 +380,136 @@ function PlaylistsContent() {
                 </div>
               ) : null}
 
-              {/* Top Gradient Banner */}
-              <div className="relative rounded-t-[22px] shrink-0 bg-gradient-to-br from-[#064e3b] via-[#022c22] to-[#111111] p-4 md:p-6 lg:p-8 z-10">
-                <div className="absolute inset-0 overflow-hidden rounded-t-[22px] pointer-events-none">
-                  <BackgroundWaveform isPlaying={isPlaying} track={track} />
-                  <div className="absolute inset-0 bg-[radial-gradient(circle_at_70%_20%,_rgba(16,185,129,0.15),_transparent_30%)]" />
-                </div>
-
-                <div className="relative flex flex-col md:flex-row md:items-end justify-between gap-4">
-                  <div>
-                    {detailView ? (
-                      <Link href={mix ? '/' : '/playlists'} className="mb-2 text-emerald-400 hover:text-emerald-300 flex items-center gap-2 text-sm font-semibold transition">
-                        <Icon name="arrow-left" className="w-4 h-4" />
-                        {mix ? 'Back to Now Playing' : 'Back to Playlists'}
-                      </Link>
-                    ) : (
-                      <p className="text-sm font-semibold text-zinc-300">Your Collection</p>
-                    )}
-                    <h1 className="mt-1 text-4xl font-black tracking-tight text-white md:text-5xl">
-                      {selectedPlaylist?.name ?? (detailView ? initialName || 'Playlist' : 'Playlists')}
-                    </h1>
-                    <p className="mt-3 max-w-xl text-sm text-zinc-300">
-                      {selectedPlaylist
-                        ? `${selectedPlaylist.track_count || 0} tracks • ${selectedPlaylist.playlist_type}`
-                        : detailView ? (loadError ? '' : 'Loading tracks…') : 'Create, manage, and play your personal and server music collections.'}
-                    </p>
-                  </div>
-                  {!detailView && (
-                    <div className="flex items-center gap-2 shrink-0 mt-4 md:mt-0 pb-2">
-                      <button
-                        onClick={() => setShowCreate(true)}
-                        className="px-5 py-2.5 bg-gradient-to-r from-emerald-500 to-emerald-600 text-emerald-950 font-semibold rounded-xl text-sm hover:from-emerald-400 hover:to-emerald-500 transition shadow-lg shrink-0"
+              {/* Main Content Area */}
+              <div className="p-4 md:p-6 pb-24 md:pb-32 lg:pb-32">
+                {detailView && (
+                  <div className="flex flex-wrap items-center justify-between gap-4 mb-5 pb-4 border-b border-white/5">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <Link
+                        href={mix ? '/' : '/playlists'}
+                        className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition shrink-0"
+                        title={mix ? 'Back to Now Playing' : 'Back to Playlists'}
+                        aria-label={mix ? 'Back to Now Playing' : 'Back to Playlists'}
                       >
-                        + Create Playlist
-                      </button>
-                      <div className="relative">
-                        <button
-                          onClick={() => setShowMainDropdown(!showMainDropdown)}
-                          className="p-2 text-zinc-400 hover:text-white transition-colors"
-                          title="More options"
-                        >
-                          <Icon name="more-horizontal" className="w-7 h-7" />
-                        </button>
-
-                        {showMainDropdown && (
-                          <>
-                            <div className="fixed inset-0 z-40" onClick={() => setShowMainDropdown(false)} />
-                            <div className="absolute top-full right-0 mt-2 w-48 bg-zinc-900 border border-white/10 rounded-2xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-                              <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
-                              <div className="relative p-1">
-                                <button
-                                  onClick={() => { setShowImportModal(true); setShowMainDropdown(false); }}
-                                  className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
-                                >
-                                  <Icon name="plus" className="w-4 h-4 text-emerald-400" />
-                                  Import Playlist
-                                </button>
-                              </div>
-                            </div>
-                          </>
-                        )}
+                        <Icon name="arrow-left" className="w-4 h-4" />
+                      </Link>
+                      <div className="flex items-baseline gap-2.5 min-w-0">
+                        <h1 className="text-xl font-bold tracking-tight text-white truncate">
+                          {selectedPlaylist?.name ?? (initialName || 'Playlist')}
+                        </h1>
+                        <span className="text-xs font-medium text-zinc-400 whitespace-nowrap shrink-0">
+                          {selectedPlaylist
+                            ? `${selectedPlaylist.track_count || 0} tracks • ${selectedPlaylist.playlist_type}`
+                            : (loadError ? '' : 'Loading…')}
+                        </span>
                       </div>
                     </div>
-                  )}
-                  {selectedPlaylist && (
-                    <div className="flex items-center gap-6 shrink-0 mt-4 md:mt-0 pb-2">
-                      <button
-                        onMouseDown={blurAfterClick}
-                        onClick={() => handlePlayPlaylist('play')}
-                        className="w-14 h-14 bg-emerald-500 text-black rounded-full flex items-center justify-center hover:scale-105 hover:bg-emerald-400 transition-transform shadow-xl shrink-0 focus:outline-none"
-                        title="Play"
-                      >
-                        <Icon name="play" className="w-6 h-6 fill-black ml-1" />
-                      </button>
-                      <button
-                        onMouseDown={blurAfterClick}
-                        onClick={() => setShuffleEnabled(!shuffleEnabled)}
-                        className={`p-2 transition-all shrink-0 focus:outline-none ${shuffleEnabled ? 'text-emerald-500 hover:text-emerald-400 hover:scale-105' : 'text-zinc-500 hover:text-zinc-400 hover:scale-105'}`}
-                        title={shuffleEnabled ? 'Disable Shuffle' : 'Enable Shuffle'}
-                      >
-                        <Icon name="shuffle" className="w-7 h-7" />
-                      </button>
-
-                      <div className="relative">
+                    {selectedPlaylist && (
+                      <div className="flex items-center gap-3 shrink-0">
                         <button
                           onMouseDown={blurAfterClick}
-                          onClick={() => setShowDropdown(!showDropdown)}
-                          className="p-2 text-zinc-400 hover:text-white transition-colors shrink-0 focus:outline-none"
-                          title="More options"
+                          onClick={() => handlePlayPlaylist('play')}
+                          className="w-10 h-10 bg-emerald-500 text-black rounded-full flex items-center justify-center hover:scale-105 hover:bg-emerald-400 transition-transform shadow-lg shrink-0 focus:outline-none"
+                          title="Play"
                         >
-                          <Icon name="more-horizontal" className="w-7 h-7" />
+                          <Icon name="play" className="w-4 h-4 fill-black ml-0.5" />
+                        </button>
+                        <button
+                          onMouseDown={blurAfterClick}
+                          onClick={() => setShuffleEnabled(!shuffleEnabled)}
+                          className={`p-2 transition-all shrink-0 focus:outline-none ${shuffleEnabled ? 'text-emerald-500 hover:text-emerald-400 hover:scale-105' : 'text-zinc-500 hover:text-zinc-400 hover:scale-105'}`}
+                          title={shuffleEnabled ? 'Disable Shuffle' : 'Enable Shuffle'}
+                        >
+                          <Icon name="shuffle" className="w-5 h-5" />
                         </button>
 
-                        {showDropdown && (
-                          <>
-                            <div className="fixed inset-0 z-40" onClick={() => setShowDropdown(false)} />
-                            <div className="absolute top-full left-0 md:left-auto md:right-0 mt-2 w-56 bg-zinc-900 border border-white/10 rounded-2xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-                              <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
-                              <div className="relative p-1">
-                                <button
-                                  onMouseDown={blurAfterClick}
-                                  onClick={() => { handlePlayPlaylist('queue'); setShowDropdown(false); }}
-                                  className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold focus:outline-none"
-                                >
-                                  <Icon name="list-plus" className="w-4 h-4 text-emerald-400" />
-                                  Add to queue
-                                </button>
-                                {savedId !== null && (
-                                  <>
-                                    <button
-                                      onClick={() => { setShowImportModal(true); setShowDropdown(false); }}
-                                      className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
-                                    >
-                                      <Icon name="plus" className="w-4 h-4 text-emerald-400" />
-                                      Import Tracks
-                                    </button>
-                                    <div className="h-px bg-white/5 my-1 mx-2" />
-                                    <button
-                                      onClick={() => { setShowDeleteModal(true); setShowDropdown(false); }}
-                                      className="w-full px-4 py-3 text-left text-sm text-red-400 hover:bg-red-500/10 rounded-xl flex items-center gap-3 transition-colors font-semibold"
-                                    >
-                                      <Icon name="trash" className="w-4 h-4 text-red-400" />
-                                      Delete
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
+                        <div className="relative">
+                          <button
+                            onMouseDown={blurAfterClick}
+                            onClick={() => setShowDropdown(!showDropdown)}
+                            className="p-2 text-zinc-400 hover:text-white transition-colors shrink-0 focus:outline-none"
+                            title="More options"
+                          >
+                            <Icon name="more-horizontal" className="w-5 h-5" />
+                          </button>
 
-              {/* Main Content Area */}
-              <div className="p-4 md:p-6 lg:p-8 pb-24 md:pb-32 lg:pb-32">
+                          {showDropdown && (
+                            <>
+                              <div className="fixed inset-0 z-40" onClick={() => setShowDropdown(false)} />
+                              <div className="absolute top-full right-0 mt-2 w-56 bg-zinc-900 border border-white/10 rounded-2xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+                                <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
+                                <div className="relative p-1">
+                                  <button
+                                    onMouseDown={blurAfterClick}
+                                    onClick={() => { handlePlayPlaylist('queue'); setShowDropdown(false); }}
+                                    className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold focus:outline-none"
+                                  >
+                                    <Icon name="list-plus" className="w-4 h-4 text-emerald-400" />
+                                    Add to queue
+                                  </button>
+                                  {savedId !== null && (
+                                    <>
+                                      <button
+                                        onClick={() => { setShowImportModal(true); setShowDropdown(false); }}
+                                        className="w-full px-4 py-3 text-left text-sm text-zinc-200 hover:bg-white/5 rounded-xl flex items-center gap-3 transition-colors font-semibold"
+                                      >
+                                        <Icon name="plus" className="w-4 h-4 text-emerald-400" />
+                                        Import Tracks
+                                      </button>
+                                      <div className="h-px bg-white/5 my-1 mx-2" />
+                                      <button
+                                        onClick={() => { setShowDeleteModal(true); setShowDropdown(false); }}
+                                        className="w-full px-4 py-3 text-left text-sm text-red-400 hover:bg-red-500/10 rounded-xl flex items-center gap-3 transition-colors font-semibold"
+                                      >
+                                        <Icon name="trash" className="w-4 h-4 text-red-400" />
+                                        Delete
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {!detailView && (
-                  <div className="relative flex items-center bg-black/60 p-1 rounded-full w-fit mb-6 ring-1 ring-white/10 shadow-inner">
-                    <div
-                      className={`absolute inset-y-1 w-[120px] bg-emerald-500 rounded-full transition-all duration-300 ease-out shadow-lg ${activeTab === 'server' ? 'translate-x-[120px]' : 'translate-x-0'}`}
-                    />
-                    <button
-                      onClick={() => setActiveTab('personal')}
-                      className={`relative z-10 w-[120px] py-2.5 rounded-full text-sm font-bold transition-colors duration-300 ${activeTab === 'personal' ? 'text-emerald-950' : 'text-zinc-400 hover:text-white'}`}
-                    >
-                      Personal
-                    </button>
-                    <button
-                      onClick={() => setActiveTab('server')}
-                      className={`relative z-10 w-[120px] py-2.5 rounded-full text-sm font-bold transition-colors duration-300 ${activeTab === 'server' ? 'text-emerald-950' : 'text-zinc-400 hover:text-white'}`}
-                    >
-                      Server
-                    </button>
+                  <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+                    <div className="relative flex items-center bg-black/60 p-1 rounded-full w-fit ring-1 ring-white/10 shadow-inner">
+                      <div
+                        className={`absolute inset-y-1 w-[120px] bg-emerald-500 rounded-full transition-all duration-300 ease-out shadow-lg ${activeTab === 'server' ? 'translate-x-[120px]' : 'translate-x-0'}`}
+                      />
+                      <button
+                        onClick={() => setActiveTab('personal')}
+                        className={`relative z-10 w-[120px] py-2 rounded-full text-sm font-bold transition-colors duration-300 ${activeTab === 'personal' ? 'text-emerald-950' : 'text-zinc-400 hover:text-white'}`}
+                      >
+                        Personal
+                      </button>
+                      <button
+                        onClick={() => setActiveTab('server')}
+                        className={`relative z-10 w-[120px] py-2 rounded-full text-sm font-bold transition-colors duration-300 ${activeTab === 'server' ? 'text-emerald-950' : 'text-zinc-400 hover:text-white'}`}
+                      >
+                        Server
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        onClick={() => setShowImportModal(true)}
+                        className="inline-flex h-9 w-[108px] items-center justify-center gap-2 rounded-xl bg-white/10 text-sm font-semibold text-white transition hover:bg-white/15 shrink-0"
+                      >
+                        <Icon name="download" className="h-4 w-4 text-emerald-400 shrink-0" />
+                        <span>Import</span>
+                      </button>
+                      <button
+                        onClick={() => setShowCreate(true)}
+                        className="inline-flex h-9 w-[108px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 text-sm font-semibold text-emerald-950 shadow-lg transition hover:from-emerald-400 hover:to-emerald-500 shrink-0"
+                      >
+                        <Icon name="plus" className="h-4 w-4 text-emerald-950 shrink-0" />
+                        <span>Create</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -529,10 +528,13 @@ function PlaylistsContent() {
                           </div>
 
                           <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                            <button onMouseDown={blurAfterClick} onClick={() => handlePlay(t, 'play', i)} className="p-2 rounded-full hover:bg-emerald-500 hover:text-emerald-950 text-zinc-300 transition focus:outline-none" title="Play Now">
+                            <button onMouseDown={blurAfterClick} onClick={() => handlePlay(t, 'play')} className="p-2 rounded-full hover:bg-emerald-500 hover:text-emerald-950 text-zinc-300 transition focus:outline-none" title="Play Now">
                               {feedbackId === `${t.id}-play` ? <Icon name="check-circle" className="w-4 h-4" /> : <Icon name="play" className="w-4 h-4" />}
                             </button>
-                            <button onMouseDown={blurAfterClick} onClick={() => handlePlay(t, 'queue', i)} className="p-2 rounded-full hover:bg-white/10 text-zinc-300 transition focus:outline-none" title="Add to Queue">
+                            <button onMouseDown={blurAfterClick} onClick={() => handlePlay(t, 'play-from', i)} className="p-2 rounded-full hover:bg-emerald-500/20 hover:text-emerald-300 text-zinc-300 transition focus:outline-none" title="Play From Here">
+                              {feedbackId === `${t.id}-play-from` ? <Icon name="check-circle" className="w-4 h-4 text-emerald-400" /> : <Icon name="list-play" className="w-4 h-4" />}
+                            </button>
+                            <button onMouseDown={blurAfterClick} onClick={() => handlePlay(t, 'queue')} className="p-2 rounded-full hover:bg-white/10 text-zinc-300 transition focus:outline-none" title="Add to Queue">
                               {feedbackId === `${t.id}-queue` ? <Icon name="check-circle" className="w-4 h-4 text-emerald-400" /> : <Icon name="list-plus" className="w-4 h-4" />}
                             </button>
                             {savedId !== null && (
@@ -556,22 +558,22 @@ function PlaylistsContent() {
                 ) : detailView ? null : (
                   <>
                     {displayedPlaylists.length > 0 ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
                         {displayedPlaylists.map((p) => (
-                          <Link key={p.id} href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`} className="group rounded-2xl bg-white/5 p-5 ring-1 ring-white/5 transition hover:bg-white/10 hover:ring-emerald-500/30 cursor-pointer">
-                            <div className="w-14 h-14 rounded-xl bg-black/40 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform text-emerald-400 overflow-hidden relative shadow-inner shrink-0">
+                          <Link key={p.id} href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`} className="group flex min-w-0 items-center gap-3.5 rounded-lg bg-white/10 p-2.5 transition hover:bg-white/18 cursor-pointer">
+                            <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-md bg-black/40 flex items-center justify-center">
                               {p.top_artworks && p.top_artworks.length > 0 ? (
                                 <div className={`w-full h-full ${p.top_artworks.length === 1 ? 'block' : 'grid grid-cols-2 grid-rows-2'}`}>
                                   {p.top_artworks.length === 1 ? (
                                     <div className="relative w-full h-full">
-                                      <FallbackImage src={p.top_artworks[0]} className="object-cover" sizes="56px" />
+                                      <FallbackImage src={p.top_artworks[0]} className="object-cover" sizes="64px" />
                                     </div>
                                   ) : (
                                     Array.from({ length: 4 }).map((_, i) => {
                                       const artwork = p.top_artworks![i] || p.top_artworks![i % p.top_artworks!.length];
                                       return artwork ? (
                                         <div key={i} className="relative w-full h-full">
-                                          <FallbackImage src={artwork} className="object-cover" sizes="28px" />
+                                          <FallbackImage src={artwork} className="object-cover" sizes="32px" />
                                         </div>
                                       ) : (
                                         <div key={i} className="bg-zinc-800 w-full h-full" />
@@ -580,15 +582,13 @@ function PlaylistsContent() {
                                   )}
                                 </div>
                               ) : (
-                                <div className="w-full h-full flex items-center justify-center bg-black/40 group-hover:bg-emerald-500/20 transition-colors">
-                                  <Icon name="disc" className="h-7 w-7" />
-                                </div>
+                                <Icon name="disc" className="h-6 w-6 text-emerald-500/50" />
                               )}
                             </div>
-                            <h3 className="font-semibold text-lg text-white truncate">{p.name}</h3>
-                            <p className="text-sm font-medium text-zinc-400 mt-1 uppercase tracking-wider text-xs">
-                              {p.track_count || 0} tracks • {p.playlist_type}
-                            </p>
+                            <div className="min-w-0 flex-1 pr-1">
+                              <p className="truncate text-[15px] font-semibold text-white group-hover:text-emerald-400 transition">{p.name}</p>
+                              <p className="truncate text-xs text-zinc-400 mt-0.5">{p.track_count || 0} tracks</p>
+                            </div>
                           </Link>
                         ))}
                       </div>
@@ -613,8 +613,6 @@ function PlaylistsContent() {
               </div>
 
             </section>
-          </div>
-        </div>
       </div>
 
       {/* Creation Modal (Moved outside overflow-hidden to fix clipping) */}
@@ -650,14 +648,25 @@ function PlaylistsContent() {
                     placeholder="E.g., Chill Vibes, Workout Mix..."
                     className="w-full px-5 py-4 bg-black/40 border border-white/10 rounded-2xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition font-medium text-lg"
                     autoFocus
+                    disabled={importing}
                   />
+                  {isPlaylistImportUrl(newName) && (
+                    <p className="mt-2 text-xs text-emerald-400 font-medium">
+                      Playlist link detected — submitting will import tracks from this playlist instead of creating an empty one.
+                    </p>
+                  )}
                 </div>
                 <div className="flex gap-3 justify-end pt-4">
-                  <button type="button" onClick={() => setShowCreate(false)} className="px-6 py-3 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-bold transition">
+                  <button type="button" disabled={importing} onClick={() => setShowCreate(false)} className="px-6 py-3 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-bold transition disabled:opacity-50">
                     Cancel
                   </button>
-                  <button type="submit" disabled={!newName.trim()} className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-bold transition shadow-lg shadow-emerald-500/20">
-                    Create Playlist
+                  <button type="submit" disabled={!newName.trim() || importing} className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-bold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2">
+                    {importing ? (
+                      <>
+                        <Icon name="loader" className="w-4 h-4 animate-spin" />
+                        Importing...
+                      </>
+                    ) : isPlaylistImportUrl(newName) ? 'Import Playlist' : 'Create Playlist'}
                   </button>
                 </div>
               </form>
@@ -672,13 +681,13 @@ function PlaylistsContent() {
           <div className="relative w-full max-w-md overflow-hidden rounded-3xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
 
-            <div className="relative p-6 border-b border-white/5 flex justify-between items-start">
-              <div className="flex flex-col gap-1 pr-4">
-                <h3 className="text-xl font-black text-white">
+            <div className="relative p-6 border-b border-white/5 flex justify-between items-start gap-2">
+              <div className="flex min-w-0 flex-1 flex-col gap-1 pr-4">
+                <h3 className="text-xl font-black text-white [overflow-wrap:anywhere]">
                   {selectedPlaylist ? `Import into ${selectedPlaylist.name}` : 'Import Playlist'}
                 </h3>
                 <p className="text-sm text-zinc-400">
-                  Paste a link from Spotify or YouTube Music.
+                  Paste a link from Spotify, YouTube, or YouTube Music.
                 </p>
               </div>
               <button disabled={importing} onClick={() => setShowImportModal(false)} className="p-2 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0 disabled:opacity-50">
@@ -691,10 +700,10 @@ function PlaylistsContent() {
                 <div>
                   <label className="block text-xs font-bold text-zinc-500 uppercase tracking-wider mb-2">Playlist Link</label>
                   <input
-                    type="url"
+                    type="text"
                     value={importUrl}
                     onChange={(e) => setImportUrl(e.target.value)}
-                    placeholder="https://open.spotify.com/playlist/..."
+                    placeholder="https://youtube.com/playlist?list=... or https://open.spotify.com/playlist/..."
                     className="w-full px-5 py-4 bg-black/40 border border-white/10 rounded-2xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition font-medium text-sm"
                     autoFocus
                     disabled={importing}
@@ -725,10 +734,10 @@ function PlaylistsContent() {
           <div className="relative w-full max-w-md overflow-hidden rounded-3xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(239,68,68,0.15),_transparent_80%)] pointer-events-none" />
 
-            <div className="relative p-6 border-b border-white/5 flex justify-between items-start">
-              <div className="flex flex-col gap-1 pr-4">
+            <div className="relative p-6 border-b border-white/5 flex justify-between items-start gap-2">
+              <div className="flex min-w-0 flex-1 flex-col gap-1 pr-4">
                 <h3 className="text-xl font-black text-white">Delete Playlist</h3>
-                <p className="text-sm text-zinc-400">
+                <p className="text-sm text-zinc-400 [overflow-wrap:anywhere]">
                   Are you sure you want to delete &quot;{selectedPlaylist?.name}&quot;?
                 </p>
               </div>

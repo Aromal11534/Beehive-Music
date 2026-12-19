@@ -2,7 +2,7 @@
 
 from io import BytesIO
 from pathlib import Path
-from fastapi import APIRouter, Depends, UploadFile, File
+from fastapi import APIRouter, Depends, Request, UploadFile, File
 from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, ImageOps, ImageSequence, UnidentifiedImageError
@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.exceptions import ValidationError
 from app.core.config import get_settings
+from app.core.rate_limit import limiter
 from app.api.v1.deps import get_current_user
 from app.schemas.common import MessageResponse
 from app.services.user_service import UserService
@@ -119,7 +120,9 @@ def _sanitize_avatar(data: bytes) -> tuple[bytes, str]:
 
 
 @router.post("/upload", response_model=MessageResponse)
+@limiter.limit("10/minute")
 async def upload_avatar(
+    request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

@@ -20,7 +20,7 @@ export default function AdminPage() {
 
   const loadUsers = async (q?: string) => {
     try {
-      const data = await api.get<UsersResponse>(`/users?page=1&page_size=50${q ? `&search=${q}` : ''}`);
+      const data = await api.get<UsersResponse>(`/users?page=1&page_size=50${q ? `&search=${encodeURIComponent(q)}` : ''}`);
       setUsers(data.users || []);
     } catch {}
   };

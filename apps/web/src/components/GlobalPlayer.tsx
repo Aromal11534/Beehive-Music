@@ -32,11 +32,15 @@ function PlaybackScrubber({
   duration,
   trackKey,
   controlsDisabled,
+  isBuffering,
+  bufferProgress,
   connectionError,
 }: {
   duration: number;
   trackKey: string;
   controlsDisabled: boolean;
+  isBuffering: boolean;
+  bufferProgress: number;
   connectionError: string | null;
 }) {
   const { isDraggingRef, commitSeek } = usePlayer();
@@ -47,6 +51,7 @@ function PlaybackScrubber({
   const isDraggingThisTrack = localSeek?.trackKey === trackKey;
   const displayPosition = isDraggingThisTrack ? localSeek.value : livePosition;
   const progress = duration > 0 ? Math.min(Math.max((displayPosition / duration) * 100, 0), 100) : 0;
+  const clampedBuffer = Math.min(Math.max(isBuffering ? Math.max(bufferProgress, 12) : bufferProgress, 0), 100);
 
   const finishSeek = useCallback(async (value: number) => {
     const target = Math.max(0, Math.min(value, duration));
@@ -61,12 +66,22 @@ function PlaybackScrubber({
     <div className="flex items-center gap-3 text-xs text-zinc-400 font-medium">
       <span className="w-10 text-right tabular-nums">{formatTime(displayPosition)}</span>
       <div className="group relative h-1.5 flex-1 rounded-full bg-zinc-800 flex items-center cursor-pointer">
+        <div className="absolute inset-0 overflow-hidden rounded-full pointer-events-none">
+          {clampedBuffer > 0 && (
+            <div
+              className={`absolute inset-y-0 left-0 rounded-full transition-[width,opacity] duration-300 ${
+                isBuffering ? 'bg-white/40 animate-pulse' : 'bg-white/25'
+              }`}
+              style={{ width: `${clampedBuffer}%` }}
+            />
+          )}
+          <div
+            className="relative z-10 h-full rounded-full bg-amber-400 group-hover:bg-amber-300 transition-colors"
+            style={{ width: `${progress}%` }}
+          />
+        </div>
         <div
-          className="absolute inset-y-0 left-0 rounded-full bg-amber-400 group-hover:bg-amber-300 transition-colors pointer-events-none"
-          style={{ width: `${progress}%` }}
-        />
-        <div
-          className={`absolute h-3.5 w-3.5 -ml-1.75 rounded-full bg-white shadow-lg pointer-events-none transition-[opacity,transform] duration-150 ${isDraggingThisTrack ? 'opacity-100 scale-110' : 'opacity-0 group-hover:opacity-100'}`}
+          className={`absolute z-20 h-3.5 w-3.5 -ml-1.75 rounded-full bg-white shadow-lg pointer-events-none transition-[opacity,transform] duration-150 ${isDraggingThisTrack ? 'opacity-100 scale-110' : 'opacity-0 group-hover:opacity-100'}`}
           style={{ left: `${progress}%` }}
         />
         <input
@@ -74,7 +89,7 @@ function PlaybackScrubber({
           min="0"
           max={duration}
           value={Math.min(displayPosition, duration)}
-          disabled={controlsDisabled || duration <= 0}
+          disabled={controlsDisabled || isBuffering || duration <= 0}
           onPointerDown={(e) => {
             isDraggingRef.current = true;
             try {
@@ -119,6 +134,8 @@ export function GlobalPlayer() {
   const [showPlaylistMenu, setShowPlaylistMenu] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [localVolume, setLocalVolume] = useState<number | null>(null);
+  const [isTogglingPreload, setIsTogglingPreload] = useState(false);
+  const [optimisticPreload, setOptimisticPreload] = useState<{ guildId: string; value: boolean } | null>(null);
   const volumeThrottleRef = useRef<number>(0);
   const pendingVolumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestVolumeRef = useRef<number | null>(null);
@@ -193,6 +210,12 @@ export function GlobalPlayer() {
   const serverVolume = state?.volume ?? 100;
   const currentVolume = localVolume ?? serverVolume;
   const controlsDisabled = connectionStatus !== 'connected';
+  const isBuffering = Boolean(state?.is_buffering && track);
+  const bufferProgress = Math.min(Math.max(state?.buffer_progress ?? (track ? 100 : 0), 0), 100);
+  const preloadMode =
+    optimisticPreload && optimisticPreload.guildId === selectedGuild
+      ? optimisticPreload.value
+      : (state?.preload_mode ?? true);
 
   const runCommand = async (action: string, value?: string | number | boolean | Record<string, unknown>) => {
     if (!(await sendCommand(action, value))) {
@@ -268,12 +291,20 @@ export function GlobalPlayer() {
               <Icon name="skip-back" className="h-5 w-5" />
             </button>
             <button
-              disabled={controlsDisabled || !track}
+              disabled={controlsDisabled || !track || isBuffering}
               onClick={() => void runCommand(state?.is_playing ? 'pause' : 'resume')}
-              title={state?.is_playing ? 'Pause' : 'Resume'}
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-black transition hover:scale-105 disabled:cursor-not-allowed disabled:opacity-40"
+              title={isBuffering ? `Buffering (${bufferProgress}%)` : state?.is_playing ? 'Pause' : 'Resume'}
+              aria-busy={isBuffering}
+              className={`flex h-10 w-10 items-center justify-center rounded-full bg-white text-black transition ${
+                isBuffering
+                  ? 'cursor-wait'
+                  : 'hover:scale-105 disabled:cursor-not-allowed disabled:opacity-40'
+              }`}
             >
-              <Icon name={state?.is_playing ? 'pause' : 'play'} className="h-5 w-5" />
+              <Icon
+                name={isBuffering ? 'loader' : state?.is_playing ? 'pause' : 'play'}
+                className={isBuffering ? 'h-5 w-5 animate-spin' : 'h-5 w-5'}
+              />
             </button>
             <button disabled={controlsDisabled || !track} onClick={() => void runCommand('skip')} title="Skip" className="text-zinc-300 transition hover:text-white hover:scale-110 disabled:cursor-not-allowed disabled:opacity-40">
               <Icon name="skip-forward" className="h-5 w-5" />
@@ -290,12 +321,70 @@ export function GlobalPlayer() {
             duration={duration}
             trackKey={trackKey}
             controlsDisabled={controlsDisabled}
+            isBuffering={isBuffering}
+            bufferProgress={bufferProgress}
             connectionError={connectionError}
           />
         </div>
 
         {/* Right: Volume & Extras */}
         <div className="flex items-center justify-end gap-4">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={preloadMode}
+            aria-label={preloadMode ? 'Full Buffer mode enabled' : 'Instant stream mode enabled'}
+            disabled={controlsDisabled}
+            onClick={() => {
+              if (isTogglingPreload) return;
+              const nextMode = !preloadMode;
+              const targetGuild = selectedGuild;
+              setIsTogglingPreload(true);
+              setOptimisticPreload({ guildId: targetGuild, value: nextMode });
+              void runCommand('preload_mode', nextMode).finally(() => {
+                setIsTogglingPreload(false);
+                setOptimisticPreload((prev) =>
+                  prev && prev.guildId === targetGuild && prev.value === nextMode ? null : prev
+                );
+              });
+            }}
+            title={
+              preloadMode
+                ? 'Full Preload Mode: buffers entire song before playing (switch for instant stream mode)'
+                : 'Instant Mode: plays immediately using fast stream (switch for full preload mode)'
+            }
+            className="group flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-zinc-400 transition hover:text-white disabled:cursor-not-allowed disabled:opacity-40 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30 rounded"
+          >
+            <span className="inline-grid items-center whitespace-nowrap text-right">
+              <span
+                aria-hidden={!preloadMode}
+                className={`col-start-1 row-start-1 transition-opacity duration-200 group-hover:text-white ${
+                  preloadMode ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                }`}
+              >
+                Full Buffer
+              </span>
+              <span
+                aria-hidden={preloadMode}
+                className={`col-start-1 row-start-1 transition-opacity duration-200 group-hover:text-white ${
+                  preloadMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+                }`}
+              >
+                Instant
+              </span>
+            </span>
+            <span
+              className={`relative inline-flex h-3 w-5 shrink-0 items-center rounded-full transition-colors duration-200 ${
+                preloadMode ? 'bg-white group-hover:bg-amber-400' : 'bg-zinc-800'
+              }`}
+            >
+              <span
+                className={`inline-block h-2 w-2 rounded-full transition-transform duration-200 ${
+                  preloadMode ? 'translate-x-2.5 bg-black' : 'translate-x-0.5 bg-zinc-400'
+                }`}
+              />
+            </span>
+          </button>
           <div className="flex items-center gap-2 w-32">
             <button
               onClick={() => {
