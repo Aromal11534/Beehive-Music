@@ -641,7 +641,7 @@ function PlaylistsContent() {
                         <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-black/40 text-emerald-500/50">
                           <Icon name="disc" className="h-8 w-8" />
                         </div>
-                        <h2 className="text-xl font-black text-white">No {activeTab === 'server' ? 'Server' : 'Personal'} Playlists</h2>
+                        <h2 className="text-lg font-semibold text-white">No {activeTab === 'server' ? 'Server' : 'Personal'} Playlists</h2>
                         <p className="text-sm text-zinc-400 mt-2 max-w-md text-center">
                           {activeTab === 'server'
                             ? "Create a server playlist to share tracks with everyone in this Discord server."
@@ -662,35 +662,35 @@ function PlaylistsContent() {
       {/* Creation Modal (Moved outside overflow-hidden to fix clipping) */}
       {showCreate && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pointer-events-auto animate-fade-in" onClick={(e) => { if (e.target === e.currentTarget) setShowCreate(false) }}>
-          <div className="relative w-full max-w-md overflow-hidden rounded-3xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
+          <div className="relative w-full max-w-md overflow-hidden rounded-2xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
 
-            <div className="relative p-6 border-b border-white/5 flex justify-between items-start">
-              <div className="flex flex-col gap-1 pr-4">
-                <h3 className="text-xl font-black text-white">
+            <div className="relative px-6 py-5 border-b border-white/5 flex justify-between items-start gap-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <h3 className="text-lg font-semibold tracking-tight text-white">
                   Create {activeTab === 'server' ? 'Server' : 'Personal'} Playlist
                 </h3>
-                <p className="text-sm text-zinc-400">
+                <p className="text-xs text-zinc-400">
                   {activeTab === 'server'
                     ? "Bound to the selected server. DJs/Admins only."
                     : "Bound to your account. Only you can view or edit."}
                 </p>
               </div>
-              <button onClick={() => setShowCreate(false)} className="p-2 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0">
-                <Icon name="x" className="w-5 h-5" />
+              <button onClick={() => setShowCreate(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0">
+                <Icon name="x" className="w-4 h-4" />
               </button>
             </div>
 
             <div className="relative p-6">
-              <form onSubmit={createPlaylist} className="space-y-6">
+              <form onSubmit={createPlaylist} className="space-y-5">
                 <div>
-                  <label className="block text-xs font-bold text-zinc-500 uppercase tracking-wider mb-2">Playlist Name</label>
+                  <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider mb-2">Playlist Name</label>
                   <input
                     type="text"
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                     placeholder="E.g., Chill Vibes, Workout Mix..."
-                    className="w-full px-5 py-4 bg-black/40 border border-white/10 rounded-2xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition font-medium text-lg"
+                    className="w-full px-4 py-3 bg-black/40 border border-white/10 rounded-xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition text-sm"
                     autoFocus
                     disabled={importing}
                   />
@@ -700,11 +700,11 @@ function PlaylistsContent() {
                     </p>
                   )}
                 </div>
-                <div className="flex gap-3 justify-end pt-4">
-                  <button type="button" disabled={importing} onClick={() => setShowCreate(false)} className="px-6 py-3 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-bold transition disabled:opacity-50">
+                <div className="flex gap-2.5 justify-end pt-2">
+                  <button type="button" disabled={importing} onClick={() => setShowCreate(false)} className="px-5 py-2.5 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-medium transition disabled:opacity-50">
                     Cancel
                   </button>
-                  <button type="submit" disabled={!newName.trim() || importing} className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-bold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2">
+                  <button type="submit" disabled={!newName.trim() || importing} className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-semibold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2">
                     {importing ? (
                       <>
                         <Icon name="loader" className="w-4 h-4 animate-spin" />
@@ -722,42 +722,42 @@ function PlaylistsContent() {
       {/* Import Modal */}
       {showImportModal && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pointer-events-auto animate-fade-in" onClick={(e) => { if (e.target === e.currentTarget && !importing) setShowImportModal(false) }}>
-          <div className="relative w-full max-w-md overflow-hidden rounded-3xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
+          <div className="relative w-full max-w-md overflow-hidden rounded-2xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
 
-            <div className="relative p-6 border-b border-white/5 flex justify-between items-start gap-2">
-              <div className="flex min-w-0 flex-1 flex-col gap-1 pr-4">
-                <h3 className="text-xl font-black text-white [overflow-wrap:anywhere]">
+            <div className="relative px-6 py-5 border-b border-white/5 flex justify-between items-start gap-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <h3 className="text-lg font-semibold tracking-tight text-white [overflow-wrap:anywhere]">
                   {selectedPlaylist ? `Import into ${selectedPlaylist.name}` : 'Import Playlist'}
                 </h3>
-                <p className="text-sm text-zinc-400">
-                  Paste a link from Spotify, YouTube, or YouTube Music.
+                <p className="text-xs text-zinc-400">
+                  Paste a Spotify, YouTube, or YouTube Music link.
                 </p>
               </div>
-              <button disabled={importing} onClick={() => setShowImportModal(false)} className="p-2 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0 disabled:opacity-50">
-                <Icon name="x" className="w-5 h-5" />
+              <button disabled={importing} onClick={() => setShowImportModal(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0 disabled:opacity-50">
+                <Icon name="x" className="w-4 h-4" />
               </button>
             </div>
 
             <div className="relative p-6">
-              <form onSubmit={importPlaylist} className="space-y-6">
+              <form onSubmit={importPlaylist} className="space-y-5">
                 <div>
-                  <label className="block text-xs font-bold text-zinc-500 uppercase tracking-wider mb-2">Playlist Link</label>
+                  <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider mb-2">Playlist Link</label>
                   <input
                     type="text"
                     value={importUrl}
                     onChange={(e) => setImportUrl(e.target.value)}
                     placeholder="https://youtube.com/playlist?list=... or https://open.spotify.com/playlist/..."
-                    className="w-full px-5 py-4 bg-black/40 border border-white/10 rounded-2xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition font-medium text-sm"
+                    className="w-full px-4 py-3 bg-black/40 border border-white/10 rounded-xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition text-sm"
                     autoFocus
                     disabled={importing}
                   />
                 </div>
-                <div className="flex gap-3 justify-end pt-4">
-                  <button type="button" disabled={importing} onClick={() => setShowImportModal(false)} className="px-6 py-3 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-bold transition disabled:opacity-50">
+                <div className="flex gap-2.5 justify-end pt-2">
+                  <button type="button" disabled={importing} onClick={() => setShowImportModal(false)} className="px-5 py-2.5 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-medium transition disabled:opacity-50">
                     Cancel
                   </button>
-                  <button type="submit" disabled={!importUrl.trim() || importing} className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-bold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2">
+                  <button type="submit" disabled={!importUrl.trim() || importing} className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-semibold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2">
                     {importing ? (
                       <>
                         <Icon name="loader" className="w-4 h-4 animate-spin" />
@@ -775,30 +775,30 @@ function PlaylistsContent() {
       {/* Delete Confirmation Modal */}
       {showDeleteModal && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pointer-events-auto animate-fade-in" onClick={(e) => { if (e.target === e.currentTarget) setShowDeleteModal(false) }}>
-          <div className="relative w-full max-w-md overflow-hidden rounded-3xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
+          <div className="relative w-full max-w-md overflow-hidden rounded-2xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(239,68,68,0.15),_transparent_80%)] pointer-events-none" />
 
-            <div className="relative p-6 border-b border-white/5 flex justify-between items-start gap-2">
-              <div className="flex min-w-0 flex-1 flex-col gap-1 pr-4">
-                <h3 className="text-xl font-black text-white">Delete Playlist</h3>
-                <p className="text-sm text-zinc-400 [overflow-wrap:anywhere]">
+            <div className="relative px-6 py-5 border-b border-white/5 flex justify-between items-start gap-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <h3 className="text-lg font-semibold tracking-tight text-white">Delete Playlist</h3>
+                <p className="text-xs text-zinc-400 [overflow-wrap:anywhere]">
                   Are you sure you want to delete &quot;{selectedPlaylist?.name}&quot;?
                 </p>
               </div>
-              <button onClick={() => setShowDeleteModal(false)} className="p-2 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0">
-                <Icon name="x" className="w-5 h-5" />
+              <button onClick={() => setShowDeleteModal(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0">
+                <Icon name="x" className="w-4 h-4" />
               </button>
             </div>
 
             <div className="relative p-6">
-              <p className="text-zinc-300 text-sm mb-6 font-medium">
+              <p className="text-zinc-300 text-sm mb-5 leading-relaxed">
                 This action cannot be undone. All tracks in this playlist will be removed from your collection.
               </p>
-              <div className="flex gap-3 justify-end">
-                <button type="button" onClick={() => setShowDeleteModal(false)} className="px-6 py-3 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-bold transition">
+              <div className="flex gap-2.5 justify-end pt-2">
+                <button type="button" onClick={() => setShowDeleteModal(false)} className="px-5 py-2.5 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-medium transition">
                   Cancel
                 </button>
-                <button type="button" onClick={executeDeletePlaylist} className="px-6 py-3 bg-red-500 hover:bg-red-400 text-red-950 rounded-xl text-sm font-bold transition shadow-lg shadow-red-500/20">
+                <button type="button" onClick={executeDeletePlaylist} className="px-5 py-2.5 bg-red-500 hover:bg-red-400 text-red-950 rounded-xl text-sm font-semibold transition shadow-lg shadow-red-500/20">
                   Delete Playlist
                 </button>
               </div>

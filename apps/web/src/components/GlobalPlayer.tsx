@@ -421,17 +421,17 @@ export function GlobalPlayer() {
       </div>
 
       {showPlaylistMenu && createPortal(
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in" onClick={(e) => { if (e.target === e.currentTarget) setShowPlaylistMenu(false) }}>
-          <div className="relative w-full max-w-md overflow-hidden rounded-3xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col">
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pointer-events-auto animate-fade-in" onClick={(e) => { if (e.target === e.currentTarget) setShowPlaylistMenu(false) }}>
+          <div className="relative w-full max-w-md overflow-hidden rounded-2xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(245,158,11,0.15),_transparent_80%)] pointer-events-none" />
 
-            <div className="relative p-6 border-b border-white/5 flex justify-between items-start">
-              <div className="flex flex-col gap-1 pr-4">
-                <h3 className="text-xl font-black text-white">Add to Playlist</h3>
-                <p className="text-sm text-zinc-400 line-clamp-1">For &quot;{currentTitle}&quot;</p>
+            <div className="relative px-6 py-5 border-b border-white/5 flex justify-between items-start gap-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <h3 className="text-lg font-semibold tracking-tight text-white">Add to Playlist</h3>
+                <p className="text-xs text-zinc-400 truncate">For &quot;{currentTitle}&quot;</p>
               </div>
-              <button onClick={() => setShowPlaylistMenu(false)} className="p-2 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0">
-                <Icon name="x" className="w-5 h-5" />
+              <button onClick={() => setShowPlaylistMenu(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0">
+                <Icon name="x" className="w-4 h-4" />
               </button>
             </div>
 

@@ -282,7 +282,7 @@ export default function NowPlayingPage() {
 
             <aside className="hidden min-h-0 w-[320px] shrink-0 overflow-y-auto rounded-lg bg-[#181818] p-4 ring-1 ring-white/5 lg:block">
               <div className="mb-4 flex items-center justify-between">
-                <h2 className="text-sm font-black">{track ? 'Now Playing' : 'Player'}</h2>
+                <h2 className="text-sm font-semibold">{track ? 'Now Playing' : 'Player'}</h2>
               </div>
 
               <div className="relative aspect-square overflow-hidden rounded-xl bg-zinc-900 shadow-2xl">
@@ -291,7 +291,7 @@ export default function NowPlayingPage() {
 
               <div className="mt-4 flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h3 className="truncate text-xl font-black">{track ? currentTitle : 'Nothing Playing'}</h3>
+                  <h3 className="truncate text-lg font-semibold">{track ? currentTitle : 'Nothing Playing'}</h3>
                   <p className="mt-1 truncate text-sm text-zinc-400">{track ? currentAuthor : 'Choose a track from Search'}</p>
                 </div>
               </div>
@@ -302,7 +302,7 @@ export default function NowPlayingPage() {
                   <div className="absolute inset-0 bg-gradient-to-t from-[#242424] via-[#242424]/80 to-transparent" />
                 </div>
                 <div className="p-4">
-                  <p className="text-sm font-black">About the artist</p>
+                  <p className="text-sm font-semibold">About the artist</p>
                   <div className="mt-3 flex items-center justify-between gap-3">
                     <div>
                       <p className="font-semibold text-white">{currentAuthor}</p>

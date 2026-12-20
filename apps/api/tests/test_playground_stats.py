@@ -39,6 +39,27 @@ async def test_playground_returns_only_accessible_servers_and_streaming_flags(mo
         "FakeRedis",
         (),
         {
+            "get": AsyncMock(
+                return_value=json.dumps({
+                    "nodes": [
+                        {
+                            "name": "au-ovh",
+                            "label": "Sydney (OVH)",
+                            "region": "au",
+                            "country": "AU",
+                            "location": "Sydney, Australia",
+                            "data_center": "OVH AU",
+                            "architecture": "x86_64",
+                            "connected": True,
+                            "online": True,
+                            "score": 92.4,
+                            "active_players": 1,
+                            "max_players": 40,
+                        }
+                    ],
+                    "assignments": {"1001": "au-ovh"},
+                })
+            ),
             "mget": AsyncMock(
                 return_value=[
                     json.dumps({
@@ -54,7 +75,7 @@ async def test_playground_returns_only_accessible_servers_and_streaming_flags(mo
                         "queue": [],
                     }),
                 ]
-            )
+            ),
         },
     )()
     monkeypatch.setattr(stats_endpoints, "redis_client", fake_redis)
@@ -67,8 +88,11 @@ async def test_playground_returns_only_accessible_servers_and_streaming_flags(mo
     assert resp.device.location
     assert resp.device.data_center
     assert resp.device.country
+    assert len(resp.nodes) == 1
+    assert resp.nodes[0].name == "au-ovh"
     assert [s.discord_guild_id for s in resp.servers] == ["1001", "2002"]
     assert resp.servers[0].is_streaming is True
+    assert resp.servers[0].assigned_node == "au-ovh"
     assert resp.servers[0].current_track_title == "Song A"
     assert resp.servers[0].queue_length == 2
     assert resp.servers[1].is_streaming is False

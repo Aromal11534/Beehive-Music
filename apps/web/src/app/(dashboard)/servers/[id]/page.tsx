@@ -171,7 +171,7 @@ export default function ServerDashboardPage() {
             <span className="px-2.5 py-1 bg-amber-500/10 text-amber-500 border border-amber-500/20 rounded-full text-xs font-semibold tracking-wide uppercase mb-3 inline-block">
               Server Overview
             </span>
-            <h1 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-white">{guild.name || 'Unknown Server'}</h1>
+            <h1 className="text-3xl sm:text-4xl md:text-5xl font-bold tracking-tight text-white">{guild.name || 'Unknown Server'}</h1>
             <p className="mt-2 text-zinc-300 max-w-xl">
               Dashboard and analytics for this Discord server.
             </p>
@@ -186,7 +186,7 @@ export default function ServerDashboardPage() {
             <div className={`w-10 h-10 rounded-xl bg-gradient-to-br ${stat.color} flex items-center justify-center mb-3`}>
               <Icon name={stat.icon} className="h-5 w-5 text-white" />
             </div>
-            <p className="text-3xl font-black text-white">{stat.value}</p>
+            <p className="text-3xl font-semibold text-white">{stat.value}</p>
             <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400 mt-1">{stat.label}</p>
           </div>
         ))}

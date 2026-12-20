@@ -7,6 +7,7 @@ import { Client } from 'discord.js';
 import { Shoukaku, Connectors, Constants, Player, LoadType, type FilterOptions, type LavalinkResponse, type Node, type NodeOption, type Track, type TrackEndEvent, type TrackExceptionEvent } from 'shoukaku';
 import { config } from '../config';
 import { QueueManager, QueueSnapshot } from './QueueManager';
+import { NodeRouter } from './NodeRouter';
 import { FilterPreset, QueueTrack, GuildPlayerState } from '../types';
 import { RedisService } from '../services/RedisService';
 import { AudioCacheService, isPrivateOrLocalHostname } from '../services/AudioCacheService';
@@ -125,10 +126,13 @@ interface PlaybackAttempt extends PlaybackReceipt {
 
 export class MusicManager {
   public shoukaku: Shoukaku;
+  public nodeRouter: NodeRouter;
   public queues: Map<string, QueueManager> = new Map();
   private client: Client;
   private redis: RedisService;
   private nodes: NodeOption[];
+  private pendingNodeForJoin: string | null = null;
+  private trackStartRequestedAt = new Map<string, number>();
   private connectPromise: Promise<void> | null = null;
   private nodeReconnectTimers = new Map<string, NodeJS.Timeout>();
   private playbackAttempts = new Map<string, PlaybackAttempt>();
@@ -165,13 +169,33 @@ export class MusicManager {
   }
 
   public isYouTubeBlocked(): boolean {
+    if (this.nodes.length > 1) {
+      const connected = this.getConnectedNodes();
+      if (connected.length === 0) return Date.now() < this.youtubeBlockedUntil;
+      return connected.every((n) => this.nodeRouter.isNodeYouTubeBlocked(n.name));
+    }
     return Date.now() < this.youtubeBlockedUntil;
   }
 
-  public markYouTubeBlocked(reason?: string): void {
+  public markYouTubeBlocked(reason?: string, nodeName?: string): void {
     const durationMs = 15 * 60 * 1000; // 15 minutes
-    this.youtubeBlockedUntil = Date.now() + durationMs;
-    console.warn(`[Player] YouTube marked as blocked for next 15 minutes (${reason ?? 'bot mitigations'})`);
+    if (nodeName) {
+      this.nodeRouter.markYouTubeBlocked(nodeName, durationMs);
+      console.warn(`[Player] YouTube marked as blocked on node ${nodeName} for 15 minutes (${reason ?? 'bot mitigations'})`);
+    }
+    if (!nodeName || this.nodes.length <= 1) {
+      this.youtubeBlockedUntil = Date.now() + durationMs;
+      console.warn(`[Player] YouTube marked as blocked for next 15 minutes (${reason ?? 'bot mitigations'})`);
+    }
+  }
+
+  private getGuildRegionHint(guildId: string): string | null {
+    const guild = this.client?.guilds?.cache?.get?.(guildId);
+    const channel = guild?.members?.me?.voice?.channel;
+    if (channel && 'rtcRegion' in channel && channel.rtcRegion) {
+      return channel.rtcRegion;
+    }
+    return null;
   }
 
   constructor(client: Client, redis: RedisService, options?: { audioCache?: AudioCacheService }) {
@@ -183,9 +207,15 @@ export class MusicManager {
       maxBytes: config.audioCacheMaxBytes,
     });
 
-    this.nodes = [
-      { name: 'local', url: `${config.lavalink.host}:${config.lavalink.port}`, auth: config.lavalink.password, secure: false, group: 'primary' }
-    ];
+    this.nodeRouter = new NodeRouter(config.lavalinkNodes, config.nodeAgentToken);
+    this.nodes = this.nodeRouter.getShoukakuNodes();
+    this.nodeRouter.setPublishCallback(async (snapshot, assignments) => {
+      await this.redis.set(
+        'beehive:cluster:nodes',
+        JSON.stringify({ updated_at: Math.floor(Date.now() / 1000), nodes: snapshot, assignments }),
+        20
+      );
+    });
 
     this.shoukaku = new Shoukaku(new Connectors.DiscordJS(client), [], {
       moveOnDisconnect: true,
@@ -195,27 +225,51 @@ export class MusicManager {
       // Shoukaku expects seconds here (it multiplies this value by 1000).
       reconnectInterval: 5,
       restTimeout: 10,
-      nodeResolver: (nodes) => this.getConnectedNodes(nodes)[0]
+      nodeResolver: (nodes) => {
+        const connected = this.getConnectedNodes(nodes);
+        if (this.pendingNodeForJoin) {
+          const preferred = connected.find((n) => n.name === this.pendingNodeForJoin);
+          if (preferred) return preferred;
+        }
+        return connected[0];
+      }
     });
 
     this.shoukaku.on('ready', (name) => {
       this.clearNodeReconnectTimer(name);
+      this.nodeRouter.setConnected(name, true);
       console.log(`[Lavalink] Node ${name} connected`);
       for (const guildId of this.queues.keys()) {
         this.scheduleQueuePreload(guildId);
       }
     });
     this.shoukaku.on('error', (name, error) => console.error(`[Lavalink] Node ${name} error:`, error));
-    this.shoukaku.on('close', (name, code, reason) => console.warn(`[Lavalink] Node ${name} closed (${code}): ${reason}`));
+    this.shoukaku.on('close', (name, code, reason) => {
+      this.nodeRouter.setConnected(name, false);
+      console.warn(`[Lavalink] Node ${name} closed (${code}): ${reason}`);
+    });
     this.shoukaku.on('raw', (name, raw) => {
       if (typeof raw !== 'object' || raw === null) return;
-      const payload = raw as { op?: string; frameStats?: { sent?: number; deficit?: number; nulled?: number } | null };
-      if (payload.op === 'stats' && payload.frameStats && ((payload.frameStats.deficit ?? 0) > 0 || (payload.frameStats.nulled ?? 0) > 0)) {
-        console.warn(
-          `[Lavalink] Node ${name} frameStats: sent=${payload.frameStats.sent ?? 0} nulled=${payload.frameStats.nulled ?? 0} deficit=${payload.frameStats.deficit ?? 0}`
-        );
+      const payload = raw as {
+        op?: string;
+        players?: number;
+        playingPlayers?: number;
+        cpu?: { lavalinkLoad?: number; systemLoad?: number };
+        frameStats?: { sent?: number; deficit?: number; nulled?: number } | null;
+      };
+      if (payload.op === 'stats') {
+        this.nodeRouter.updateLavalinkStats(name, payload);
+        if (payload.frameStats && ((payload.frameStats.deficit ?? 0) > 0 || (payload.frameStats.nulled ?? 0) > 0)) {
+          console.warn(
+            `[Lavalink] Node ${name} frameStats: sent=${payload.frameStats.sent ?? 0} nulled=${payload.frameStats.nulled ?? 0} deficit=${payload.frameStats.deficit ?? 0}`
+          );
+        }
       }
     });
+
+    if (config.lavalinkNodes.some((n) => Boolean(n.agentUrl))) {
+      this.nodeRouter.startPolling(5000);
+    }
   }
 
   async connectLavalink(): Promise<void> {
@@ -753,9 +807,18 @@ export class MusicManager {
   private getPlaybackNodes(player: Player, excludedNodes: Set<string> = new Set()): Node[] {
     const connectedNodes = this.getConnectedNodes()
       .filter((node) => !excludedNodes.has(node.name));
+    if (this.nodes.length > 1) {
+      const ranked = this.nodeRouter.rankNodes({
+        regionHint: this.getGuildRegionHint(player.guildId),
+        isYouTube: true,
+        excludeNodes: excludedNodes,
+      });
+      const order = new Map(ranked.map((r, i) => [r.name, i]));
+      connectedNodes.sort((a, b) => (order.get(a.name) ?? 999) - (order.get(b.name) ?? 999));
+    }
     const currentNode = connectedNodes.find((node) => node.name === player.node.name);
 
-    return currentNode
+    return currentNode && !this.nodeRouter.isNodeYouTubeBlocked(currentNode.name)
       ? [currentNode, ...connectedNodes.filter((node) => node.name !== currentNode.name)]
       : connectedNodes;
   }
@@ -1444,20 +1507,42 @@ export class MusicManager {
 
     await this.connectLavalink();
 
+    const chosenName = this.nodeRouter.selectNode({
+      guildId,
+      regionHint: this.getGuildRegionHint(guildId),
+      isYouTube: true,
+    });
+    this.pendingNodeForJoin = chosenName;
     const node = this.shoukaku.options.nodeResolver(this.shoukaku.nodes);
-    if (!node) throw new Error('No Lavalink nodes available');
+    if (!node) {
+      this.pendingNodeForJoin = null;
+      throw new Error('No Lavalink nodes available');
+    }
 
     const shardId = guild.shardId ?? 0;
 
-    player = await this.shoukaku.joinVoiceChannel({
-      guildId,
-      channelId,
-      shardId,
-      deaf: true,
-    });
+    try {
+      player = await this.shoukaku.joinVoiceChannel({
+        guildId,
+        channelId,
+        shardId,
+        deaf: true,
+      });
+    } finally {
+      this.pendingNodeForJoin = null;
+    }
+    if (player.node?.name) {
+      this.nodeRouter.assignGuild(guildId, player.node.name);
+    }
+    this.trackStartRequestedAt.set(guildId, Date.now());
 
     // Set up event handlers
     player.on('start', async (data) => {
+      const requestedAt = this.trackStartRequestedAt.get(guildId);
+      if (requestedAt) {
+        this.nodeRouter.recordDeliveryLatency(player.node.name, Date.now() - requestedAt);
+        this.trackStartRequestedAt.delete(guildId);
+      }
       const attempt = this.eventAttempt(guildId, data.track);
       if (!attempt) return;
 
@@ -1522,7 +1607,7 @@ export class MusicManager {
         exceptionMessage.includes('requires login') ||
         exceptionMessage.includes('Sign in')
       ) {
-        this.markYouTubeBlocked(exceptionMessage);
+        this.markYouTubeBlocked(exceptionMessage, nodeName);
       }
 
       const attempt = this.eventAttempt(guildId, error.track);
@@ -1958,6 +2043,8 @@ export class MusicManager {
       await this.stop(guildId);
       await this.shoukaku.leaveVoiceChannel(guildId);
       this.queues.delete(guildId);
+      this.nodeRouter.clearGuildAssignment(guildId);
+      this.trackStartRequestedAt.delete(guildId);
       this.clearPreloadDelayTimer(guildId);
       this.preloadDirty.delete(guildId);
       this.seekGuards.delete(guildId);

@@ -17,6 +17,32 @@ interface PlaygroundDevice {
   total_servers: number;
 }
 
+interface PlaygroundNode {
+  name: string;
+  label: string;
+  region: string;
+  country: string;
+  location: string;
+  data_center: string;
+  architecture: string;
+  connected: boolean;
+  online: boolean;
+  is_residential: boolean;
+  score: number;
+  cpu_percent: number;
+  load_1m: number;
+  ram_avail_mb: number;
+  ram_total_mb: number;
+  disk_avail_gb: number;
+  active_players: number;
+  max_players: number;
+  rtt_ms: number | null;
+  delivery_ms: number | null;
+  frame_deficit_ratio: number;
+  yt_blocked: boolean;
+  uptime_s: number;
+}
+
 interface PlaygroundServer {
   guild_id: number;
   discord_guild_id: string;
@@ -28,18 +54,19 @@ interface PlaygroundServer {
   current_track_title: string | null;
   current_track_author: string | null;
   queue_length: number;
+  assigned_node: string | null;
 }
 
 interface PlaygroundResponse {
   device: PlaygroundDevice;
+  nodes?: PlaygroundNode[];
   servers: PlaygroundServer[];
 }
 
 interface ConnectorLine {
   id: string;
   path: string;
-  isStreaming: boolean;
-  isPaused: boolean;
+  variant: 'mesh' | 'streaming' | 'paused' | 'idle';
 }
 
 function buildOrthogonalPath(startX: number, startY: number, endX: number, endY: number): string {
@@ -61,6 +88,41 @@ function buildOrthogonalPath(startX: number, startY: number, endX: number, endY:
   ].join(' ');
 }
 
+function CountryBadge({ country }: { country: string }) {
+  const code = country.trim().toLowerCase();
+  if (code === 'india' || code === 'in') {
+    return (
+      <span title="India" className="inline-flex h-4 w-6 shrink-0 overflow-hidden rounded-[2px] border border-white/15">
+        <svg viewBox="0 0 24 16" className="h-full w-full" aria-hidden="true">
+          <rect width="24" height="5.34" y="0" fill="#FF9933" />
+          <rect width="24" height="5.34" y="5.33" fill="#FFFFFF" />
+          <rect width="24" height="5.34" y="10.66" fill="#138808" />
+          <circle cx="12" cy="8" r="1.7" fill="none" stroke="#000080" strokeWidth="0.6" />
+        </svg>
+      </span>
+    );
+  }
+  if (code === 'australia' || code === 'au') {
+    return (
+      <span title="Australia" className="shrink-0 rounded border border-white/15 bg-[#00008B]/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+        AU
+      </span>
+    );
+  }
+  if (code === 'canada' || code === 'ca') {
+    return (
+      <span title="Canada" className="shrink-0 rounded border border-white/15 bg-red-600/60 px-1.5 py-0.5 text-[10px] font-medium text-white">
+        CA
+      </span>
+    );
+  }
+  return (
+    <span className="shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+      {country.slice(0, 2).toUpperCase()}
+    </span>
+  );
+}
+
 export default function PlaygroundPage() {
   const router = useRouter();
   const { setSelectedGuild } = useGuilds();
@@ -73,6 +135,7 @@ export default function PlaygroundPage() {
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const deviceRef = useRef<HTMLDivElement | null>(null);
+  const nodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const serverRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const dragRef = useRef<{
     pointerId: number;
@@ -82,34 +145,63 @@ export default function PlaygroundPage() {
     originY: number;
   } | null>(null);
 
-  const recomputeLines = useCallback((servers: PlaygroundServer[]) => {
+  const recomputeLines = useCallback((nodes: PlaygroundNode[], servers: PlaygroundServer[]) => {
     const stageEl = stageRef.current;
     const deviceEl = deviceRef.current;
-    if (!stageEl || !deviceEl || servers.length === 0) {
+    if (!stageEl || !deviceEl) {
       setLines([]);
       return;
     }
 
     const sRect = stageEl.getBoundingClientRect();
     const dRect = deviceEl.getBoundingClientRect();
-    const startX = dRect.left - sRect.left + dRect.width / 2;
-    const startY = dRect.bottom - sRect.top;
+    const hubX = dRect.left - sRect.left + dRect.width / 2;
+    const hubY = dRect.bottom - sRect.top;
 
     const nextLines: ConnectorLine[] = [];
+
+    if (nodes.length > 0) {
+      for (const node of nodes) {
+        const nodeEl = nodeRefs.current[node.name];
+        if (!nodeEl) continue;
+        const nRect = nodeEl.getBoundingClientRect();
+        const endX = nRect.left - sRect.left + nRect.width / 2;
+        const endY = nRect.top - sRect.top;
+        nextLines.push({
+          id: `hub-${node.name}`,
+          path: buildOrthogonalPath(hubX, hubY, endX, endY),
+          variant: node.connected ? 'mesh' : 'idle',
+        });
+      }
+    }
+
     for (const srv of servers) {
-      const nodeEl = serverRefs.current[srv.discord_guild_id];
-      if (!nodeEl) continue;
-      const nRect = nodeEl.getBoundingClientRect();
-      const endX = nRect.left - sRect.left + nRect.width / 2;
-      const endY = nRect.top - sRect.top;
-      const path = buildOrthogonalPath(startX, startY, endX, endY);
+      const srvEl = serverRefs.current[srv.discord_guild_id];
+      if (!srvEl) continue;
+      const srvRect = srvEl.getBoundingClientRect();
+      const endX = srvRect.left - sRect.left + srvRect.width / 2;
+      const endY = srvRect.top - sRect.top;
+
+      let startX = hubX;
+      let startY = hubY;
+      if (nodes.length > 0) {
+        const assignedEl = srv.assigned_node ? nodeRefs.current[srv.assigned_node] : null;
+        const fallbackEl = nodeRefs.current[nodes[0].name];
+        const sourceEl = assignedEl || fallbackEl;
+        if (sourceEl) {
+          const srcRect = sourceEl.getBoundingClientRect();
+          startX = srcRect.left - sRect.left + srcRect.width / 2;
+          startY = srcRect.bottom - sRect.top;
+        }
+      }
+
       nextLines.push({
-        id: srv.discord_guild_id,
-        path,
-        isStreaming: srv.is_streaming,
-        isPaused: srv.is_paused,
+        id: `srv-${srv.discord_guild_id}`,
+        path: buildOrthogonalPath(startX, startY, endX, endY),
+        variant: srv.is_streaming ? 'streaming' : srv.is_paused ? 'paused' : 'idle',
       });
     }
+
     setLines(nextLines);
   }, []);
 
@@ -172,12 +264,13 @@ export default function PlaygroundPage() {
   }, []);
 
   useEffect(() => {
+    const nodes = data?.nodes ?? [];
     const servers = data?.servers ?? [];
     const canvasEl = canvasRef.current;
     if (!canvasEl) return;
 
-    const rafId = requestAnimationFrame(() => recomputeLines(servers));
-    const onResize = () => recomputeLines(servers);
+    const rafId = requestAnimationFrame(() => recomputeLines(nodes, servers));
+    const onResize = () => recomputeLines(nodes, servers);
     const observer = new ResizeObserver(onResize);
     observer.observe(canvasEl);
     window.addEventListener('resize', onResize);
@@ -190,6 +283,7 @@ export default function PlaygroundPage() {
   }, [data, recomputeLines]);
 
   const device = data?.device;
+  const nodes = data?.nodes ?? [];
   const servers = data?.servers ?? [];
 
   return (
@@ -225,7 +319,7 @@ export default function PlaygroundPage() {
         >
           <div
             ref={stageRef}
-            className="relative flex w-full max-w-5xl flex-col items-center"
+            className="relative flex w-full max-w-6xl flex-col items-center"
             style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0)` }}
           >
             {/* SVG Connector Overlay */}
@@ -248,15 +342,17 @@ export default function PlaygroundPage() {
                     d={line.path}
                     fill="none"
                     stroke={
-                      line.isStreaming
+                      line.variant === 'streaming'
                         ? 'rgba(16, 185, 129, 0.25)'
-                        : line.isPaused
+                        : line.variant === 'paused'
                           ? 'rgba(245, 158, 11, 0.35)'
-                          : 'rgba(255, 255, 255, 0.14)'
+                          : line.variant === 'mesh'
+                            ? 'rgba(16, 185, 129, 0.22)'
+                            : 'rgba(255, 255, 255, 0.14)'
                     }
-                    strokeWidth={line.isStreaming ? 2 : 1.5}
+                    strokeWidth={line.variant === 'streaming' ? 2 : 1.5}
                   />
-                  {line.isStreaming && (
+                  {line.variant === 'streaming' && (
                     <path
                       d={line.path}
                       fill="none"
@@ -282,151 +378,192 @@ export default function PlaygroundPage() {
                 Loading host topology...
               </div>
             ) : (
-              <div className="relative z-10 flex w-full flex-col items-center gap-24">
-                {/* Root Node: Current Host Device */}
+              <div className="relative z-10 flex w-full flex-col items-center gap-20">
+                {/* Tier 1: Primary Hub / Router */}
                 <div
                   ref={deviceRef}
                   data-playground-node
                   className="relative w-full max-w-[340px] cursor-default rounded-xl border border-white/10 bg-[#181818] shadow-2xl"
                 >
-                <div className="flex items-start justify-between gap-4 p-4">
-                  <div className="flex items-start gap-3.5 min-w-0">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
-                      <Icon name="server" className="h-5 w-5" />
+                  <div className="flex items-start justify-between gap-4 p-4">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
+                        <Icon name="server" className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="truncate text-sm font-semibold text-white">
+                          {device.name}
+                        </h2>
+                        <p className="truncate text-xs text-zinc-300 mt-0.5">
+                          {device.location}
+                        </p>
+                        <p className="truncate text-xs text-zinc-500 mt-0.5">
+                          {device.architecture} · {device.data_center}
+                        </p>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <h2 className="truncate text-sm font-semibold text-white">
-                        {device.name}
-                      </h2>
-                      <p className="truncate text-xs text-zinc-300 mt-0.5">
-                        {device.location}
-                      </p>
-                      <p className="truncate text-xs text-zinc-500 mt-0.5">
-                        {device.architecture} · {device.data_center}
-                      </p>
-                    </div>
+                    <CountryBadge country={device.country} />
                   </div>
-                  {device.country.toLowerCase() === 'india' ? (
-                    <span
-                      title={device.country}
-                      aria-label={device.country}
-                      className="inline-flex h-5 w-7 shrink-0 overflow-hidden rounded-[3px] border border-white/15 shadow-sm"
-                    >
-                      <svg viewBox="0 0 24 16" className="h-full w-full" aria-hidden="true">
-                        <rect width="24" height="5.34" y="0" fill="#FF9933" />
-                        <rect width="24" height="5.34" y="5.33" fill="#FFFFFF" />
-                        <rect width="24" height="5.34" y="10.66" fill="#138808" />
-                        <circle cx="12" cy="8" r="1.7" fill="none" stroke="#000080" strokeWidth="0.6" />
-                      </svg>
+
+                  <div className="flex items-center justify-between gap-2 border-t border-white/10 px-4 py-2.5 text-[11px] text-zinc-400">
+                    <span className="truncate">
+                      {device.country} · {device.data_center}
                     </span>
-                  ) : (
-                    <span className="shrink-0 rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-zinc-300">
-                      {device.country}
+                    <span className={`shrink-0 tabular-nums font-medium ${device.active_streams > 0 ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                      {device.active_streams}/{device.total_servers} live
                     </span>
-                  )}
+                  </div>
+
+                  <span className="absolute -bottom-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-[#121212] bg-emerald-400" />
                 </div>
 
-                <div className="flex items-center justify-between gap-2 border-t border-white/10 px-4 py-2.5 text-[11px] text-zinc-400">
-                  <span className="truncate">
-                    {device.country} · {device.data_center}
-                  </span>
-                  <span className={`shrink-0 tabular-nums font-medium ${device.active_streams > 0 ? 'text-emerald-400' : 'text-zinc-500'}`}>
-                    {device.active_streams}/{device.total_servers} live
-                  </span>
-                </div>
-
-                {/* Bottom anchor port */}
-                <span className="absolute -bottom-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-[#121212] bg-emerald-400" />
-              </div>
-
-              {/* Child Nodes: Accessible Discord Servers */}
-              {servers.length > 0 ? (
-                <div className="flex flex-wrap items-stretch justify-center gap-5">
-                  {servers.map((srv) => (
-                    <button
-                      key={srv.discord_guild_id}
-                      data-playground-node
-                      ref={(el) => {
-                        serverRefs.current[srv.discord_guild_id] = el;
-                      }}
-                      type="button"
-                      onClick={() => {
-                        setSelectedGuild(srv.discord_guild_id);
-                        router.push('/');
-                      }}
-                      className={`group relative flex w-[250px] flex-col rounded-xl border bg-[#181818] text-left transition cursor-pointer hover:bg-[#202020] ${
-                        srv.is_streaming
-                          ? 'border-emerald-500/45 shadow-[0_0_24px_rgba(16,185,129,0.14)]'
-                          : srv.is_paused
-                            ? 'border-amber-500/35'
-                            : 'border-white/10 hover:border-white/20'
-                      }`}
-                    >
-                      {/* Top anchor port */}
-                      <span
-                        className={`absolute -top-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-[#121212] ${
-                          srv.is_streaming
-                            ? 'bg-emerald-400'
-                            : srv.is_paused
-                              ? 'bg-amber-400'
-                              : 'bg-zinc-600'
+                {/* Tier 2: Distributed Audio Nodes */}
+                {nodes.length > 0 && (
+                  <div className="flex flex-wrap items-stretch justify-center gap-4">
+                    {nodes.map((node) => (
+                      <div
+                        key={node.name}
+                        data-playground-node
+                        ref={(el) => {
+                          nodeRefs.current[node.name] = el;
+                        }}
+                        className={`relative flex w-[235px] cursor-default flex-col rounded-xl border bg-[#181818] text-left shadow-xl ${
+                          node.yt_blocked
+                            ? 'border-amber-500/40'
+                            : node.connected
+                              ? 'border-emerald-500/35'
+                              : 'border-white/10 opacity-75'
                         }`}
-                      />
-
-                      <div className="flex items-center gap-3 p-3.5">
-                        <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-zinc-800">
-                          {srv.icon_url ? (
-                            <FallbackImage
-                              src={srv.icon_url}
-                              alt={srv.name}
-                              className="object-cover"
-                              sizes="40px"
-                            />
-                          ) : (
-                            <Icon
-                              name="server"
-                              className={`h-5 w-5 ${srv.is_streaming ? 'text-emerald-400' : 'text-zinc-400'}`}
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-semibold text-white group-hover:text-emerald-400 transition">
-                            {srv.name}
-                          </p>
-                          <p className="text-[11px] text-zinc-500 capitalize">
-                            {srv.role} · {srv.queue_length} queued
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="mt-auto flex items-center gap-2 border-t border-white/10 px-3.5 py-2 text-[11px]">
+                      >
                         <span
-                          className={`truncate font-medium ${
-                            srv.is_streaming
-                              ? 'text-emerald-400'
-                              : srv.is_paused
-                                ? 'text-amber-400'
-                                : 'text-zinc-500'
+                          className={`absolute -top-1.5 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full border-2 border-[#121212] ${
+                            node.yt_blocked
+                              ? 'bg-amber-400'
+                              : node.connected
+                                ? 'bg-emerald-400'
+                                : 'bg-zinc-600'
                           }`}
-                          title={srv.current_track_title || undefined}
-                        >
-                          {srv.is_streaming
-                            ? srv.current_track_title || 'Streaming'
-                            : srv.is_paused
-                              ? `Paused: ${srv.current_track_title || 'Track'}`
-                              : 'Idle'}
-                        </span>
+                        />
+                        <div className="flex items-start justify-between gap-2 p-3.5">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold text-white">
+                              {node.label}
+                            </p>
+                            <p className="truncate text-[11px] text-zinc-400 mt-0.5">
+                              {node.location}
+                            </p>
+                            <p className="truncate text-[10px] text-zinc-500 mt-0.5">
+                              {node.architecture} · {node.data_center}
+                            </p>
+                          </div>
+                          <CountryBadge country={node.country} />
+                        </div>
+                        <div className="mt-auto flex items-center justify-between gap-2 border-t border-white/10 px-3.5 py-2 text-[10px] tabular-nums text-zinc-400">
+                          <span>
+                            {node.active_players}/{node.max_players} streams
+                            {node.rtt_ms !== null ? ` · ${node.rtt_ms}ms` : ''}
+                          </span>
+                          <span className={node.yt_blocked ? 'text-amber-400 font-medium' : node.connected ? 'text-emerald-400 font-medium' : 'text-zinc-500'}>
+                            {node.yt_blocked ? 'YT limit' : node.connected ? `score ${Math.round(node.score)}` : 'offline'}
+                          </span>
+                        </div>
+                        <span
+                          className={`absolute -bottom-1.5 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full border-2 border-[#121212] ${
+                            node.connected ? 'bg-emerald-400' : 'bg-zinc-600'
+                          }`}
+                        />
                       </div>
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-dashed border-white/10 bg-white/5 px-6 py-4 text-sm text-zinc-400">
-                  No accessible Discord servers connected yet.
-                </div>
-              )}
-            </div>
-          )}
+                    ))}
+                  </div>
+                )}
+
+                {/* Tier 3: Accessible Discord Servers */}
+                {servers.length > 0 ? (
+                  <div className="flex flex-wrap items-stretch justify-center gap-5">
+                    {servers.map((srv) => (
+                      <button
+                        key={srv.discord_guild_id}
+                        data-playground-node
+                        ref={(el) => {
+                          serverRefs.current[srv.discord_guild_id] = el;
+                        }}
+                        type="button"
+                        onClick={() => {
+                          setSelectedGuild(srv.discord_guild_id);
+                          router.push('/');
+                        }}
+                        className={`group relative flex w-[250px] flex-col rounded-xl border bg-[#181818] text-left transition cursor-pointer hover:bg-[#202020] ${
+                          srv.is_streaming
+                            ? 'border-emerald-500/45 shadow-[0_0_24px_rgba(16,185,129,0.14)]'
+                            : srv.is_paused
+                              ? 'border-amber-500/35'
+                              : 'border-white/10 hover:border-white/20'
+                        }`}
+                      >
+                        <span
+                          className={`absolute -top-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-[#121212] ${
+                            srv.is_streaming
+                              ? 'bg-emerald-400'
+                              : srv.is_paused
+                                ? 'bg-amber-400'
+                                : 'bg-zinc-600'
+                          }`}
+                        />
+
+                        <div className="flex items-center gap-3 p-3.5">
+                          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-zinc-800">
+                            {srv.icon_url ? (
+                              <FallbackImage
+                                src={srv.icon_url}
+                                alt={srv.name}
+                                className="object-cover"
+                                sizes="40px"
+                              />
+                            ) : (
+                              <Icon
+                                name="server"
+                                className={`h-5 w-5 ${srv.is_streaming ? 'text-emerald-400' : 'text-zinc-400'}`}
+                              />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold text-white group-hover:text-emerald-400 transition">
+                              {srv.name}
+                            </p>
+                            <p className="text-[11px] text-zinc-500 capitalize">
+                              {srv.role} · {srv.queue_length} queued
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-auto flex items-center gap-2 border-t border-white/10 px-3.5 py-2 text-[11px]">
+                          <span
+                            className={`truncate font-medium ${
+                              srv.is_streaming
+                                ? 'text-emerald-400'
+                                : srv.is_paused
+                                  ? 'text-amber-400'
+                                  : 'text-zinc-500'
+                            }`}
+                            title={srv.current_track_title || undefined}
+                          >
+                            {srv.is_streaming
+                              ? srv.current_track_title || 'Streaming'
+                              : srv.is_paused
+                                ? `Paused: ${srv.current_track_title || 'Track'}`
+                                : 'Idle'}
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-white/10 bg-white/5 px-6 py-4 text-sm text-zinc-400">
+                    No accessible Discord servers connected yet.
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

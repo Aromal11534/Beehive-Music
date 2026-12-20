@@ -32,6 +32,32 @@ class PlaygroundDevice(BaseModel):
     total_servers: int
 
 
+class PlaygroundNode(BaseModel):
+    name: str
+    label: str
+    region: str
+    country: str
+    location: str
+    data_center: str
+    architecture: str
+    connected: bool
+    online: bool
+    is_residential: bool = False
+    score: float = 0.0
+    cpu_percent: float = 0.0
+    load_1m: float = 0.0
+    ram_avail_mb: int = 0
+    ram_total_mb: int = 0
+    disk_avail_gb: float = 0.0
+    active_players: int = 0
+    max_players: int = 20
+    rtt_ms: float | None = None
+    delivery_ms: float | None = None
+    frame_deficit_ratio: float = 0.0
+    yt_blocked: bool = False
+    uptime_s: int = 0
+
+
 class PlaygroundServer(BaseModel):
     guild_id: int
     discord_guild_id: str
@@ -43,10 +69,12 @@ class PlaygroundServer(BaseModel):
     current_track_title: str | None = None
     current_track_author: str | None = None
     queue_length: int
+    assigned_node: str | None = None
 
 
 class PlaygroundResponse(BaseModel):
     device: PlaygroundDevice
+    nodes: list[PlaygroundNode] = []
     servers: list[PlaygroundServer]
 
 
@@ -55,12 +83,31 @@ async def get_playground_topology(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return host node metadata and streaming status for the current user's accessible servers."""
+    """Return hub metadata, distributed audio node health, and streaming status for accessible servers."""
     guild_service = GuildService(db)
     accesses = await guild_service.get_user_guilds(current_user.id)
 
     discord_ids = [a.guild.discord_guild_id for a in accesses if a.guild]
     state_by_gid: dict[str, dict] = {}
+    cluster_nodes: list[PlaygroundNode] = []
+    assignments: dict[str, str] = {}
+
+    try:
+        raw_cluster = await redis_client.get("beehive:cluster:nodes")
+        if raw_cluster:
+            parsed_cluster = json.loads(raw_cluster)
+            if isinstance(parsed_cluster, dict):
+                raw_nodes = parsed_cluster.get("nodes") or []
+                if isinstance(raw_nodes, list):
+                    for item in raw_nodes:
+                        if isinstance(item, dict) and item.get("name"):
+                            cluster_nodes.append(PlaygroundNode(**item))
+                raw_assignments = parsed_cluster.get("assignments") or {}
+                if isinstance(raw_assignments, dict):
+                    assignments = {str(k): str(v) for k, v in raw_assignments.items()}
+    except Exception:
+        pass
+
     if discord_ids:
         try:
             raw_states = await redis_client.mget([f"player_state:{gid}" for gid in discord_ids])
@@ -103,19 +150,20 @@ async def get_playground_topology(
                 current_track_title=(current_track.get("title") or current_track.get("track_title")) if current_track else None,
                 current_track_author=(current_track.get("author") or current_track.get("track_author")) if current_track else None,
                 queue_length=len(queue),
+                assigned_node=assignments.get(gid),
             )
         )
 
     device = PlaygroundDevice(
-        name="Beehive Host",
+        name=os.getenv("HOST_NAME", "Beehive Hub"),
         architecture=platform.machine() or "unknown",
-        location=os.getenv("HOST_LOCATION", "South Asia (India)"),
-        data_center=os.getenv("HOST_DATA_CENTER", "HomeLab"),
-        country=os.getenv("HOST_COUNTRY", "India"),
+        location=os.getenv("HOST_LOCATION", "Sydney, Australia"),
+        data_center=os.getenv("HOST_DATA_CENTER", "OVH Dedicated"),
+        country=os.getenv("HOST_COUNTRY", "Australia"),
         active_streams=active_streams,
         total_servers=len(servers),
     )
-    return PlaygroundResponse(device=device, servers=servers)
+    return PlaygroundResponse(device=device, nodes=cluster_nodes, servers=servers)
 
 @router.get("", response_model=StatsResponse)
 async def get_stats(
