@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { api, ApiError } from '@/lib/api';
+import { fetchCached, getCached, invalidateCache, prefetchApi } from '@/lib/cache';
 import type { PlayerTrack, PlaylistSummary, PlaylistDetail, PlaylistTrack } from '@/lib/types';
 import { Icon } from '@/components/icons';
 import { useGuilds } from '@/context/GuildContext';
@@ -59,8 +60,15 @@ function isPlaylistImportUrl(value: string): boolean {
 }
 
 function PlaylistsContent() {
-  const [personalPlaylists, setPersonalPlaylists] = useState<PlaylistSummary[]>([]);
-  const [serverPlaylists, setServerPlaylists] = useState<PlaylistSummary[]>([]);
+  const { guilds, selectedGuild } = useGuilds();
+  const activeGuildRecord = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
+  const activeGuildDbId = activeGuildRecord?.guild_id ?? null;
+  const serverPlaylistsPath = activeGuildDbId ? `/guilds/${activeGuildDbId}/playlists` : null;
+
+  const [personalPlaylists, setPersonalPlaylists] = useState<PlaylistSummary[]>(() => getCached<PlaylistSummary[]>('/playlists') ?? []);
+  const [serverPlaylists, setServerPlaylists] = useState<PlaylistSummary[]>(() =>
+    serverPlaylistsPath ? (getCached<PlaylistSummary[]>(serverPlaylistsPath) ?? []) : []
+  );
   const [activeTab, setActiveTab] = useState<'personal' | 'server'>('personal');
   const [showCreate, setShowCreate] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -69,7 +77,6 @@ function PlaylistsContent() {
   const [importing, setImporting] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
-  const { guilds, selectedGuild } = useGuilds();
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
   const [shuffleEnabled, setShuffleEnabled] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -90,34 +97,26 @@ function PlaylistsContent() {
   const savedId = initialType !== 'dynamic' && Number.isSafeInteger(parsedId) && parsedId > 0 ? parsedId : null;
   const [detail, setDetail] = useState<{ id: number; data?: PlaylistDetail; error?: string } | null>(null);
 
-  const fetchPlaylists = useCallback(async () => {
-    let personal: PlaylistSummary[] = [];
-    let server: PlaylistSummary[] = [];
+  const fetchPlaylists = useCallback(async (force = false) => {
     let firstError: string | null = null;
-
-    try {
-      personal = await api.get<PlaylistSummary[]>('/playlists');
-    } catch (error: unknown) {
+    const personalPromise = fetchCached<PlaylistSummary[]>('/playlists', { force }).catch((error: unknown) => {
       firstError = getErrorMessage(error, 'Failed to load personal playlists.');
-    }
-
-    if (selectedGuild) {
-      const g = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
-      if (g && g.guild_id) {
-        try {
-          server = await api.get<PlaylistSummary[]>(`/guilds/${g.guild_id}/playlists`);
-        } catch (error: unknown) {
+      return getCached<PlaylistSummary[]>('/playlists') ?? [];
+    });
+    const serverPromise = serverPlaylistsPath
+      ? fetchCached<PlaylistSummary[]>(serverPlaylistsPath, { force }).catch((error: unknown) => {
           firstError ??= getErrorMessage(error, 'Failed to load server playlists.');
-        }
-      }
-    }
+          return getCached<PlaylistSummary[]>(serverPlaylistsPath) ?? [];
+        })
+      : Promise.resolve<PlaylistSummary[]>([]);
 
+    const [personal, server] = await Promise.all([personalPromise, serverPromise]);
     return { personal, server, error: firstError };
-  }, [selectedGuild, guilds]);
+  }, [serverPlaylistsPath]);
 
   useEffect(() => {
     let cancelled = false;
-    void fetchPlaylists().then(({ personal, server, error }) => {
+    void fetchPlaylists(listRevision > 0).then(({ personal, server, error }) => {
       if (!cancelled) {
         setPersonalPlaylists(personal);
         setServerPlaylists(server);
@@ -130,10 +129,12 @@ function PlaylistsContent() {
   useEffect(() => {
     if (savedId === null) return;
     let active = true;
-    void api.get<PlaylistDetail>(`/playlists/${savedId}`).then(data => {
+    const path = `/playlists/${savedId}`;
+    const cachedDetail = getCached<PlaylistDetail>(path);
+    void fetchCached<PlaylistDetail>(path, { force: detailRevision > 0 }).then(data => {
       if (active) setDetail({ id: savedId, data });
     }).catch((error: unknown) => {
-      if (active) setDetail({ id: savedId, error: getErrorMessage(error, 'Failed to load playlist.') });
+      if (active && !cachedDetail) setDetail({ id: savedId, error: getErrorMessage(error, 'Failed to load playlist.') });
     });
     return () => { active = false; };
   }, [savedId, detailRevision]);
@@ -146,6 +147,7 @@ function PlaylistsContent() {
     try {
       if (savedId !== null) {
         await api.post(`/playlists/${savedId}/import`, { url: cleanUrl });
+        invalidateCache(`/playlists/${savedId}`);
         reloadDetail();
       } else {
         const payload: ImportPlaylistPayload = { url: cleanUrl, playlist_type: activeTab };
@@ -158,6 +160,8 @@ function PlaylistsContent() {
           payload.owner_guild_id = g.guild_id;
         }
         const p = await api.post<PlaylistSummary>('/playlists/import', payload);
+        invalidateCache('/playlists');
+        if (serverPlaylistsPath) invalidateCache(serverPlaylistsPath);
         router.push(`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`);
       }
 
@@ -196,6 +200,8 @@ function PlaylistsContent() {
 
     try {
       await api.post('/playlists', payload);
+      invalidateCache('/playlists');
+      if (serverPlaylistsPath) invalidateCache(serverPlaylistsPath);
       setNewName('');
       setShowCreate(false);
       reloadList();
@@ -246,7 +252,8 @@ function PlaylistsContent() {
   }, [initialId, initialName, initialType, track, queue]);
 
   const currentDetail = detail?.id === savedId ? detail : null;
-  const selectedPlaylist = mix ?? currentDetail?.data;
+  const cachedPlaylistDetail = savedId !== null ? getCached<PlaylistDetail>(`/playlists/${savedId}`) : undefined;
+  const selectedPlaylist = mix ?? currentDetail?.data ?? cachedPlaylistDetail;
   const detailView = savedId !== null || !!mix;
   const loadError = detailView ? currentDetail?.error : listError;
 
@@ -311,6 +318,9 @@ function PlaylistsContent() {
     if (!selectedPlaylist || typeof selectedPlaylist.id !== 'number') return;
     try {
       await api.delete(`/playlists/${selectedPlaylist.id}/tracks/${trackId}`);
+      invalidateCache(`/playlists/${selectedPlaylist.id}`);
+      invalidateCache('/playlists');
+      if (serverPlaylistsPath) invalidateCache(serverPlaylistsPath);
       reloadDetail();
       reloadList();
     } catch {
@@ -357,6 +367,9 @@ function PlaylistsContent() {
 
     try {
       await api.delete(`/playlists/${selectedPlaylist.id}`);
+      invalidateCache(`/playlists/${selectedPlaylist.id}`);
+      invalidateCache('/playlists');
+      if (serverPlaylistsPath) invalidateCache(serverPlaylistsPath);
       setShowDeleteModal(false);
       router.replace('/playlists');
       reloadList();
@@ -476,38 +489,63 @@ function PlaylistsContent() {
                   </div>
                 )}
                 {!detailView && (
-                  <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
-                    <div className="relative flex items-center bg-black/60 p-1 rounded-full w-fit ring-1 ring-white/10 shadow-inner">
-                      <div
-                        className={`absolute inset-y-1 w-[120px] bg-emerald-500 rounded-full transition-all duration-300 ease-out shadow-lg ${activeTab === 'server' ? 'translate-x-[120px]' : 'translate-x-0'}`}
-                      />
+                  <div className="flex flex-wrap items-center justify-between gap-4 mb-5 border-b border-white/5 pb-3">
+                    <div role="tablist" aria-label="Playlist type" className="flex items-center gap-6">
                       <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'personal'}
                         onClick={() => setActiveTab('personal')}
-                        className={`relative z-10 w-[120px] py-2 rounded-full text-sm font-bold transition-colors duration-300 ${activeTab === 'personal' ? 'text-emerald-950' : 'text-zinc-400 hover:text-white'}`}
+                        className={`relative flex h-9 items-center gap-1.5 text-sm font-semibold transition-colors cursor-pointer ${
+                          activeTab === 'personal' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
                       >
-                        Personal
+                        <span>Personal</span>
+                        <span className={`text-xs tabular-nums ${activeTab === 'personal' ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                          {personalPlaylists.length}
+                        </span>
+                        <span
+                          className={`absolute -bottom-[13px] left-0 right-0 h-0.5 rounded-full bg-emerald-400 transition-opacity duration-200 ${
+                            activeTab === 'personal' ? 'opacity-100' : 'opacity-0'
+                          }`}
+                        />
                       </button>
                       <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'server'}
                         onClick={() => setActiveTab('server')}
-                        className={`relative z-10 w-[120px] py-2 rounded-full text-sm font-bold transition-colors duration-300 ${activeTab === 'server' ? 'text-emerald-950' : 'text-zinc-400 hover:text-white'}`}
+                        className={`relative flex h-9 items-center gap-1.5 text-sm font-semibold transition-colors cursor-pointer ${
+                          activeTab === 'server' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
                       >
-                        Server
+                        <span>Server</span>
+                        <span className={`text-xs tabular-nums ${activeTab === 'server' ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                          {serverPlaylists.length}
+                        </span>
+                        <span
+                          className={`absolute -bottom-[13px] left-0 right-0 h-0.5 rounded-full bg-emerald-400 transition-opacity duration-200 ${
+                            activeTab === 'server' ? 'opacity-100' : 'opacity-0'
+                          }`}
+                        />
                       </button>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <button
+                        type="button"
                         onClick={() => setShowImportModal(true)}
-                        className="inline-flex h-9 w-[108px] items-center justify-center gap-2 rounded-xl bg-white/10 text-sm font-semibold text-white transition hover:bg-white/15 shrink-0"
+                        className="inline-flex h-9 w-[108px] items-center justify-center gap-1.5 rounded-xl bg-white/10 text-sm font-semibold leading-none text-white transition hover:bg-white/15 shrink-0 cursor-pointer"
                       >
-                        <Icon name="download" className="h-4 w-4 text-emerald-400 shrink-0" />
-                        <span>Import</span>
+                        <Icon name="download" strokeWidth={2} className="block h-[14px] w-[14px] text-emerald-400 shrink-0" />
+                        <span className="leading-none">Import</span>
                       </button>
                       <button
+                        type="button"
                         onClick={() => setShowCreate(true)}
-                        className="inline-flex h-9 w-[108px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 text-sm font-semibold text-emerald-950 shadow-lg transition hover:from-emerald-400 hover:to-emerald-500 shrink-0"
+                        className="inline-flex h-9 w-[108px] items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 text-sm font-semibold leading-none text-emerald-950 shadow-lg transition hover:from-emerald-400 hover:to-emerald-500 shrink-0 cursor-pointer"
                       >
-                        <Icon name="plus" className="h-4 w-4 text-emerald-950 shrink-0" />
-                        <span>Create</span>
+                        <Icon name="plus" strokeWidth={2} className="block h-[17px] w-[17px] text-emerald-950 shrink-0" />
+                        <span className="leading-none">Create</span>
                       </button>
                     </div>
                   </div>
@@ -560,7 +598,13 @@ function PlaylistsContent() {
                     {displayedPlaylists.length > 0 ? (
                       <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
                         {displayedPlaylists.map((p) => (
-                          <Link key={p.id} href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`} className="group flex min-w-0 items-center gap-3.5 rounded-lg bg-white/10 p-2.5 transition hover:bg-white/18 cursor-pointer">
+                          <Link
+                            key={p.id}
+                            href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`}
+                            onMouseEnter={() => prefetchApi<PlaylistDetail>(`/playlists/${p.id}`)}
+                            onFocus={() => prefetchApi<PlaylistDetail>(`/playlists/${p.id}`)}
+                            className="group flex min-w-0 items-center gap-3.5 rounded-lg bg-white/10 p-2.5 transition hover:bg-white/18 cursor-pointer"
+                          >
                             <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-md bg-black/40 flex items-center justify-center">
                               {p.top_artworks && p.top_artworks.length > 0 ? (
                                 <div className={`w-full h-full ${p.top_artworks.length === 1 ? 'block' : 'grid grid-cols-2 grid-rows-2'}`}>

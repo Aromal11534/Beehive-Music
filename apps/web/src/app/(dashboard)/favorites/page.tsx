@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { api, ApiError } from '@/lib/api';
+import { fetchCached, getCached, setCached } from '@/lib/cache';
 import type { FavoriteTrack } from '@/lib/types';
 import { Icon } from '@/components/icons';
 import { useGuilds } from '@/context/GuildContext';
@@ -24,17 +25,17 @@ function shuffleArray<T>(items: T[]): T[] {
 }
 
 export default function FavoritesPage() {
-  const [favorites, setFavorites] = useState<FavoriteTrack[]>([]);
+  const [favorites, setFavorites] = useState<FavoriteTrack[]>(() => getCached<FavoriteTrack[]>('/favorites') ?? []);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(() => !getCached<FavoriteTrack[]>('/favorites'));
   const { selectedGuild } = useGuilds();
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
 
-  const loadFavorites = async () => {
-    setIsLoading(true);
+  const loadFavorites = async (force = false) => {
+    if (!getCached<FavoriteTrack[]>('/favorites')) setIsLoading(true);
     setLoadError(null);
     try {
-      const data = await api.get<FavoriteTrack[]>('/favorites');
+      const data = await fetchCached<FavoriteTrack[]>('/favorites', { force });
       setFavorites(Array.isArray(data) ? data : []);
     } catch (error: unknown) {
       setLoadError(getErrorMessage(error, 'Failed to load favorites.'));
@@ -45,10 +46,11 @@ export default function FavoritesPage() {
 
   useEffect(() => {
     let cancelled = false;
-    void api.get<FavoriteTrack[]>('/favorites').then((data) => {
+    const cached = getCached<FavoriteTrack[]>('/favorites');
+    void fetchCached<FavoriteTrack[]>('/favorites').then((data) => {
       if (!cancelled) setFavorites(Array.isArray(data) ? data : []);
     }).catch((error: unknown) => {
-      if (!cancelled) setLoadError(getErrorMessage(error, 'Failed to load favorites.'));
+      if (!cancelled && !cached) setLoadError(getErrorMessage(error, 'Failed to load favorites.'));
     }).finally(() => {
       if (!cancelled) setIsLoading(false);
     });
@@ -70,6 +72,7 @@ export default function FavoritesPage() {
     try {
       const response = await api.post<FavoriteTrack[]>('/favorites/import', { url: cleanUrl });
       setFavorites(response);
+      setCached('/favorites', response);
       setImportUrl('');
       setShowImportModal(false);
       toast.success('Imported tracks to favorites');
@@ -84,7 +87,11 @@ export default function FavoritesPage() {
     e.stopPropagation();
     try {
       await api.delete(`/favorites/${id}`);
-      setFavorites(prev => prev.filter(f => f.id !== id));
+      setFavorites(prev => {
+        const next = prev.filter(f => f.id !== id);
+        setCached('/favorites', next);
+        return next;
+      });
       toast.success('Removed from favorites');
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, 'Failed to remove track.'));

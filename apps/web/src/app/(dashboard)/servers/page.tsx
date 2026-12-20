@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
+import { fetchCached, getCached, setCached } from '@/lib/cache';
 import { useAuth } from '@/context/AuthContext';
 import type { GuildAccess } from '@/lib/types';
 import { Icon } from '@/components/icons';
@@ -27,8 +28,8 @@ function getDiscordInviteUrl() {
 
 export default function ServersPage() {
   const { user } = useAuth();
-  const [guilds, setGuilds] = useState<GuildAccess[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [guilds, setGuilds] = useState<GuildAccess[]>(() => getCached<GuildAccess[]>('/guilds/my') ?? []);
+  const [isLoading, setIsLoading] = useState(() => !getCached<GuildAccess[]>('/guilds/my'));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<number | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
@@ -42,10 +43,11 @@ export default function ServersPage() {
 
   useEffect(() => {
     let cancelled = false;
-    void api.get<GuildAccess[]>('/guilds/my').then((data) => {
+    const cached = getCached<GuildAccess[]>('/guilds/my');
+    void fetchCached<GuildAccess[]>('/guilds/my').then((data) => {
       if (!cancelled) setGuilds(Array.isArray(data) ? data : []);
     }).catch((error: unknown) => {
-      if (!cancelled) setLoadError(error instanceof Error ? error.message : 'Failed to load servers.');
+      if (!cancelled && !cached) setLoadError(error instanceof Error ? error.message : 'Failed to load servers.');
     }).finally(() => {
       if (!cancelled) setIsLoading(false);
     });
@@ -53,10 +55,10 @@ export default function ServersPage() {
   }, []);
 
   const retryLoad = async () => {
-    setIsLoading(true);
+    if (!getCached<GuildAccess[]>('/guilds/my')) setIsLoading(true);
     setLoadError(null);
     try {
-      const data = await api.get<GuildAccess[]>('/guilds/my');
+      const data = await fetchCached<GuildAccess[]>('/guilds/my', { force: true });
       setGuilds(Array.isArray(data) ? data : []);
     } catch (error: unknown) {
       setLoadError(error instanceof Error ? error.message : 'Failed to load servers.');
@@ -70,7 +72,11 @@ export default function ServersPage() {
     setRemovingId(guildId);
     try {
       await api.post(`/guilds/${guildId}/leave`);
-      setGuilds((prev) => prev.filter((g) => g.guild_id !== guildId));
+      setGuilds((prev) => {
+        const next = prev.filter((g) => g.guild_id !== guildId);
+        setCached('/guilds/my', next);
+        return next;
+      });
       removeGuildFromContext(guildId);
     } catch (e: unknown) {
       alert(`Failed to remove bot: ${e instanceof Error ? e.message : 'Unknown error'}`);

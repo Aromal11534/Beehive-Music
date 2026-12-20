@@ -1,13 +1,13 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import type { PlayerTrack, PlaylistSummary } from '@/lib/types';
+import type { PlayerTrack, PlaylistDetail, PlaylistSummary } from '@/lib/types';
 import { Icon } from '@/components/icons';
 import { useGuilds } from '@/context/GuildContext';
 import { BackgroundWaveform } from '@/components/BackgroundWaveform';
 import { usePlayer } from '@/context/PlayerContext';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/lib/api';
+import { fetchCached, getCached, prefetchApi } from '@/lib/cache';
 import Link from 'next/link';
 import { FallbackImage } from '@/components/FallbackImage';
 
@@ -67,8 +67,16 @@ export default function NowPlayingPage() {
   const { user } = useAuth();
   const displayName = user?.display_name || user?.username || 'you';
   const [greeting] = useState(getGreeting);
-  const [serverPlaylists, setServerPlaylists] = useState<PlaylistSummary[]>([]);
-  const [personalPlaylists, setPersonalPlaylists] = useState<PlaylistSummary[]>([]);
+  const activeGuildDbId = guilds.find((gu) => gu.guild?.discord_guild_id === selectedGuild)?.guild_id ?? null;
+  const serverPlaylistsPath = activeGuildDbId ? `/guilds/${activeGuildDbId}/playlists` : null;
+  const [serverPlaylistsState, setServerPlaylistsState] = useState<{ path: string; data: PlaylistSummary[] } | null>(null);
+  const [personalPlaylists, setPersonalPlaylists] = useState<PlaylistSummary[]>(() => getCached<PlaylistSummary[]>('/playlists') ?? []);
+
+  const serverPlaylists = serverPlaylistsPath
+    ? (serverPlaylistsState?.path === serverPlaylistsPath
+        ? serverPlaylistsState.data
+        : (getCached<PlaylistSummary[]>(serverPlaylistsPath) ?? []).slice(0, 6))
+    : [];
 
   const track = state?.current_track;
   const currentTitle = getTrackTitle(track);
@@ -76,34 +84,23 @@ export default function NowPlayingPage() {
   const queue = state?.queue ?? [];
 
   useEffect(() => {
-    async function loadServerPlaylists() {
-      if (!selectedGuild) {
-        setServerPlaylists([]);
-        return;
-      }
-      const g = guilds.find((gu) => gu.guild?.discord_guild_id === selectedGuild);
-      if (g && g.guild_id) {
-        try {
-          const s = await api.get<PlaylistSummary[]>(`/guilds/${g.guild_id}/playlists`);
-          setServerPlaylists(s.slice(0, 6));
-        } catch {
-          setServerPlaylists([]);
-        }
-      } else {
-        setServerPlaylists([]);
-      }
-    }
-    loadServerPlaylists();
-  }, [selectedGuild, guilds]);
+    if (!serverPlaylistsPath) return;
+    let cancelled = false;
+    const cached = getCached<PlaylistSummary[]>(serverPlaylistsPath);
+    void fetchCached<PlaylistSummary[]>(serverPlaylistsPath).then((s) => {
+      if (!cancelled) setServerPlaylistsState({ path: serverPlaylistsPath, data: s.slice(0, 6) });
+    }).catch(() => {
+      if (!cancelled && !cached) setServerPlaylistsState({ path: serverPlaylistsPath, data: [] });
+    });
+    return () => { cancelled = true; };
+  }, [serverPlaylistsPath]);
 
   useEffect(() => {
-    async function loadPersonalPlaylists() {
-      try {
-        const p = await api.get<PlaylistSummary[]>('/playlists');
-        setPersonalPlaylists(p);
-      } catch { }
-    }
-    loadPersonalPlaylists();
+    let cancelled = false;
+    void fetchCached<PlaylistSummary[]>('/playlists').then((p) => {
+      if (!cancelled) setPersonalPlaylists(p);
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   const featuredTracks = track ? [track, ...queue].slice(0, 6) : queue.slice(0, 6);
@@ -167,7 +164,13 @@ export default function NowPlayingPage() {
                   </div>
                   <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
                     {serverPlaylists.length > 0 ? serverPlaylists.map((p) => (
-                      <Link href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`} key={p.id} className="group flex items-center gap-3 rounded-lg bg-white/10 p-2 transition hover:bg-white/18 cursor-pointer">
+                      <Link
+                        href={`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`}
+                        key={p.id}
+                        onMouseEnter={() => prefetchApi<PlaylistDetail>(`/playlists/${p.id}`)}
+                        onFocus={() => prefetchApi<PlaylistDetail>(`/playlists/${p.id}`)}
+                        className="group flex items-center gap-3 rounded-lg bg-white/10 p-2 transition hover:bg-white/18 cursor-pointer"
+                      >
                         <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded bg-black/40 flex items-center justify-center">
                           {p.top_artworks && p.top_artworks.length > 0 ? (
                             <div className={`w-full h-full ${p.top_artworks.length === 1 ? 'block' : 'grid grid-cols-2 grid-rows-2'}`}>
@@ -247,7 +250,13 @@ export default function NowPlayingPage() {
 
                       if (card.type === 'playlist') {
                         return (
-                          <Link href={`/playlists?id=${card.playlist.id}&name=${encodeURIComponent(card.playlist.name)}`} key={card.id} className={wrapperClass}>
+                          <Link
+                            href={`/playlists?id=${card.playlist.id}&name=${encodeURIComponent(card.playlist.name)}`}
+                            key={card.id}
+                            onMouseEnter={() => prefetchApi<PlaylistDetail>(`/playlists/${card.playlist.id}`)}
+                            onFocus={() => prefetchApi<PlaylistDetail>(`/playlists/${card.playlist.id}`)}
+                            className={wrapperClass}
+                          >
                             {content}
                           </Link>
                         );

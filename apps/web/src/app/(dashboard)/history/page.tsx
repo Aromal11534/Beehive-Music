@@ -1,22 +1,33 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { api } from '@/lib/api';
+import { fetchCached, getCached } from '@/lib/cache';
 import type { TrackHistoryEntry } from '@/lib/types';
 import { Icon } from '@/components/icons';
 
 export default function HistoryPage() {
-  const [history, setHistory] = useState<TrackHistoryEntry[]>([]);
+  const [history, setHistory] = useState<TrackHistoryEntry[]>(() => getCached<TrackHistoryEntry[]>('/history?limit=50') ?? []);
+  const [isLoading, setIsLoading] = useState(() => !getCached<TrackHistoryEntry[]>('/history?limit=50'));
 
   useEffect(() => {
-    api.get<TrackHistoryEntry[]>('/history?limit=50').then(setHistory).catch(() => {});
+    let cancelled = false;
+    void fetchCached<TrackHistoryEntry[]>('/history?limit=50').then((data) => {
+      if (!cancelled) setHistory(Array.isArray(data) ? data : []);
+    }).catch(() => {}).finally(() => {
+      if (!cancelled) setIsLoading(false);
+    });
+    return () => { cancelled = true; };
   }, []);
 
   return (
     <div className="space-y-6 animate-slide-up">
       <h1 className="text-2xl font-semibold text-zinc-100 tracking-tight">Play History</h1>
 
-      {history.length > 0 ? (
+      {isLoading ? (
+        <div className="flex h-48 items-center justify-center text-zinc-400">
+          <Icon name="loader" className="mr-2 h-5 w-5 animate-spin" /> Loading history...
+        </div>
+      ) : history.length > 0 ? (
         <div className="space-y-2">
           {history.map((entry, i) => (
             <div key={i} className="glass-card p-4 flex items-center gap-4 hover:border-amber-500/10 transition">

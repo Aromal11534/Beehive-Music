@@ -3,6 +3,7 @@ import Image from 'next/image';
 
 export type IconName =
   | 'admin'
+  | 'activity'
   | 'arrow-left'
   | 'arrow-right'
   | 'chart'
@@ -45,6 +46,7 @@ export type IconName =
 
 const paths: Record<IconName, ReactElement> = {
   admin: <path d="M12 3l7 3v5c0 4.5-2.9 8.7-7 10-4.1-1.3-7-5.5-7-10V6l7-3z M9.5 12l1.8 1.8 3.7-4" />,
+  activity: <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />,
   'arrow-left': <path d="M19 12H5m6-6-6 6 6 6" />,
   'arrow-right': <path d="M5 12h14m-6-6 6 6-6 6" />,
   chart: <path d="M4 19V5m0 14h16M8 16V9m4 7V6m4 10v-4" />,

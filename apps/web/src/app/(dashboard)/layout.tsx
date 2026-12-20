@@ -7,12 +7,23 @@ import Link from 'next/link';
 import Image from 'next/image';
 import { BrandMark, Icon, type IconName } from '@/components/icons';
 import { getApiBase } from '@/lib/api';
+import { prefetchApi } from '@/lib/cache';
 import { TopSearchBar } from '@/components/TopSearchBar';
 import { GuildProvider } from '@/context/GuildContext';
 import { PlayerProvider } from '@/context/PlayerContext';
 import { GlobalPlayer } from '@/components/GlobalPlayer';
 
+const NAV_PREFETCH_PATHS: Record<string, string> = {
+  '/playground': '/stats/playground',
+  '/playlists': '/playlists',
+  '/favorites': '/favorites',
+  '/history': '/history?limit=50',
+  '/servers': '/guilds/my',
+  '/admin': '/users?page=1&page_size=50',
+};
+
 const navigationTop: Array<{ name: string; href: string; icon: IconName }> = [
+  { name: 'Playground', href: '/playground', icon: 'activity' },
   { name: 'Now Playing', href: '/', icon: 'music' },
   { name: 'Playlists', href: '/playlists', icon: 'disc' },
   { name: 'Favorites', href: '/favorites', icon: 'star' },
@@ -97,6 +108,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 <Link
                   key={item.href}
                   href={item.href}
+                  onMouseEnter={() => {
+                    const apiPath = NAV_PREFETCH_PATHS[item.href];
+                    if (apiPath) prefetchApi(apiPath);
+                  }}
+                  onFocus={() => {
+                    const apiPath = NAV_PREFETCH_PATHS[item.href];
+                    if (apiPath) prefetchApi(apiPath);
+                  }}
                   onClick={() => setSidebarOpen(false)}
                   className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 ${
                     isActive

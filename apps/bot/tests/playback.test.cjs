@@ -835,3 +835,78 @@ test('setPreloadMode toggles between full buffer mode and instant mode', async (
   await music.setPreloadMode('guild', true);
   assert.equal(music.getState('guild').preloadMode, true);
 });
+
+test('joinChannel destroys stale disconnected voice player and rejoins Discord voice', async () => {
+  const music = musicManager();
+  const botId = 'bot-user-1';
+  Object.defineProperty(music.client, 'user', { value: { id: botId }, configurable: true });
+
+  const guild = {
+    id: 'guild-1',
+    shardId: 0,
+    channels: { cache: new Map() },
+    voiceStates: { cache: new Map([[botId, { channelId: null }]]) },
+    members: { me: { voice: { channelId: null } } },
+  };
+  music.client.guilds.cache.set('guild-1', guild);
+
+  let leftCount = 0;
+  let joinedPayload = null;
+  let destroyedCount = 0;
+  const newPlayer = {
+    volume: 100,
+    on() {},
+    async setGlobalVolume(v) { this.volume = v; },
+    async destroy() { destroyedCount++; },
+    clean() {},
+  };
+
+  music.shoukaku.nodes.set('local', { name: 'local', state: 1 });
+  music.shoukaku.players.set('guild-1', {
+    volume: 100,
+    async destroy() { destroyedCount++; },
+    clean() {},
+  });
+  music.shoukaku.connections.set('guild-1', {
+    channelId: null,
+    sessionId: 'stale-session',
+    serverUpdate: { endpoint: 'old.discord.media' },
+    state: 3, // DISCONNECTED
+    disconnect() {},
+  });
+  music.shoukaku.leaveVoiceChannel = async (gid) => {
+    leftCount++;
+    music.shoukaku.connections.delete(gid);
+    music.shoukaku.players.delete(gid);
+  };
+  music.shoukaku.joinVoiceChannel = async (opts) => {
+    joinedPayload = opts;
+    music.shoukaku.players.set(opts.guildId, newPlayer);
+    music.shoukaku.connections.set(opts.guildId, {
+      channelId: opts.channelId,
+      sessionId: 'fresh-session',
+      serverUpdate: { endpoint: 'new.discord.media' },
+      state: 1, // CONNECTED
+    });
+    return newPlayer;
+  };
+  music.connectLavalink = async () => {};
+
+  const player = await music.joinChannel('guild-1', 'vc-999');
+  assert.equal(leftCount, 1);
+  assert.deepEqual(joinedPayload, { guildId: 'guild-1', channelId: 'vc-999', shardId: 0, deaf: true });
+  assert.equal(player, newPlayer);
+  assert.equal(destroyedCount, 0);
+
+  // External disconnect cleans up dead player & clears current track while preserving queued tracks
+  const queue = music.getQueue('guild-1');
+  queue.current = track('Now');
+  queue.add(track('Next'));
+  assert.equal(await music.handleExternalVoiceDisconnect('guild-1'), true);
+  assert.equal(leftCount, 2);
+  assert.equal(music.shoukaku.players.has('guild-1'), false);
+  assert.equal(music.shoukaku.connections.has('guild-1'), false);
+  assert.equal(queue.current, null);
+  assert.equal(queue.tracks.length, 1);
+  assert.equal(queue.tracks[0].title, 'Next');
+});

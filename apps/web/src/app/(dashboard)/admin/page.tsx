@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api, getApiBase } from '@/lib/api';
+import { fetchCached, getCached } from '@/lib/cache';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import type { User } from '@/lib/types';
@@ -15,12 +16,13 @@ interface UsersResponse {
 export default function AdminPage() {
   const { user } = useAuth();
   const router = useRouter();
-  const [users, setUsers] = useState<User[]>([]);
+  const [users, setUsers] = useState<User[]>(() => getCached<UsersResponse>('/users?page=1&page_size=50')?.users ?? []);
   const [search, setSearch] = useState('');
 
   const loadUsers = async (q?: string) => {
     try {
-      const data = await api.get<UsersResponse>(`/users?page=1&page_size=50${q ? `&search=${encodeURIComponent(q)}` : ''}`);
+      const path = `/users?page=1&page_size=50${q ? `&search=${encodeURIComponent(q)}` : ''}`;
+      const data = q ? await api.get<UsersResponse>(path) : await fetchCached<UsersResponse>(path);
       setUsers(data.users || []);
     } catch {}
   };
@@ -32,14 +34,9 @@ export default function AdminPage() {
     }
 
     let isMounted = true;
-    async function fetchUsers() {
-      try {
-        const data = await api.get<UsersResponse>('/users?page=1&page_size=50');
-        if (isMounted) setUsers(data.users || []);
-      } catch {}
-    }
-
-    void fetchUsers();
+    void fetchCached<UsersResponse>('/users?page=1&page_size=50').then((data) => {
+      if (isMounted) setUsers(data.users || []);
+    }).catch(() => {});
     return () => { isMounted = false; };
   }, [user, router]);
 

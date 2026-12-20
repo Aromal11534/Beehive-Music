@@ -137,22 +137,60 @@ class PlaylistService:
         return playlists
 
     async def _populate_playlist_metadata(self, playlists: list[Playlist]):
+        if not playlists:
+            return
+        playlist_ids = [p.id for p in playlists]
+
+        # Batch track counts in a single query (eliminates N+1 round-trips).
+        count_result = await self.db.execute(
+            select(PlaylistTrack.playlist_id, func.count(PlaylistTrack.id))
+            .where(PlaylistTrack.playlist_id.in_(playlist_ids))
+            .group_by(PlaylistTrack.playlist_id)
+        )
+        counts_by_id = {pid: count for pid, count in count_result.all()}
+
+        # Batch top-4 artworks per playlist in a single window query.
+        grouped_artworks = (
+            select(
+                PlaylistTrack.playlist_id.label("playlist_id"),
+                PlaylistTrack.artwork_url.label("artwork_url"),
+                func.count(PlayHistory.id).label("play_count"),
+                func.min(PlaylistTrack.position).label("min_pos"),
+            )
+            .outerjoin(PlayHistory, PlayHistory.track_url == PlaylistTrack.track_url)
+            .where(
+                PlaylistTrack.playlist_id.in_(playlist_ids),
+                PlaylistTrack.artwork_url.isnot(None),
+            )
+            .group_by(PlaylistTrack.playlist_id, PlaylistTrack.artwork_url)
+            .subquery()
+        )
+        ranked_artworks = (
+            select(
+                grouped_artworks.c.playlist_id,
+                grouped_artworks.c.artwork_url,
+                func.row_number().over(
+                    partition_by=grouped_artworks.c.playlist_id,
+                    order_by=(
+                        grouped_artworks.c.play_count.desc(),
+                        grouped_artworks.c.min_pos.asc(),
+                    ),
+                ).label("rn"),
+            )
+            .subquery()
+        )
+        artwork_result = await self.db.execute(
+            select(ranked_artworks.c.playlist_id, ranked_artworks.c.artwork_url)
+            .where(ranked_artworks.c.rn <= 4)
+            .order_by(ranked_artworks.c.playlist_id.asc(), ranked_artworks.c.rn.asc())
+        )
+        artworks_by_id: dict[int, list[str]] = {}
+        for pid, url in artwork_result.all():
+            artworks_by_id.setdefault(pid, []).append(url)
+
         for p in playlists:
-            count_result = await self.db.execute(
-                select(func.count()).where(PlaylistTrack.playlist_id == p.id)
-            )
-            p.track_count = count_result.scalar() or 0
-            
-            artwork_query = (
-                select(PlaylistTrack.artwork_url)
-                .outerjoin(PlayHistory, PlayHistory.track_url == PlaylistTrack.track_url)
-                .where(PlaylistTrack.playlist_id == p.id, PlaylistTrack.artwork_url.isnot(None))
-                .group_by(PlaylistTrack.artwork_url)
-                .order_by(func.count(PlayHistory.id).desc(), func.min(PlaylistTrack.position).asc())
-                .limit(4)
-            )
-            artwork_result = await self.db.execute(artwork_query)
-            p.top_artworks = list(artwork_result.scalars().all())
+            p.track_count = counts_by_id.get(p.id, 0)
+            p.top_artworks = artworks_by_id.get(p.id, [])
 
     async def update_playlist(self, playlist_id: int, data: PlaylistUpdate, user_id: int, is_admin: bool = False) -> Playlist:
         playlist = await self._lock_for_edit(playlist_id, user_id, is_admin)

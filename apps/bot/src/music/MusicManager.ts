@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { Client } from 'discord.js';
-import { Shoukaku, Connectors, Player, LoadType, type FilterOptions, type LavalinkResponse, type Node, type NodeOption, type Track, type TrackEndEvent, type TrackExceptionEvent } from 'shoukaku';
+import { Shoukaku, Connectors, Constants, Player, LoadType, type FilterOptions, type LavalinkResponse, type Node, type NodeOption, type Track, type TrackEndEvent, type TrackExceptionEvent } from 'shoukaku';
 import { config } from '../config';
 import { QueueManager, QueueSnapshot } from './QueueManager';
 import { FilterPreset, QueueTrack, GuildPlayerState } from '../types';
@@ -1342,6 +1342,57 @@ export class MusicManager {
     );
   }
 
+  private getDiscordBotVoiceChannelId(guild: NonNullable<ReturnType<Client['guilds']['cache']['get']>>): string | null | undefined {
+    const botUserId = this.client.user?.id;
+    const botVoiceState = botUserId ? guild.voiceStates?.cache?.get(botUserId) : undefined;
+    if (botVoiceState) {
+      return botVoiceState.channelId ?? null;
+    }
+    const meVoice = guild.members?.me?.voice;
+    if (meVoice) {
+      return meVoice.channelId ?? null;
+    }
+    return undefined;
+  }
+
+  private async destroyVoicePlayer(guildId: string): Promise<void> {
+    this.leavingVoiceGuilds.add(guildId);
+    try {
+      await this.shoukaku.leaveVoiceChannel(guildId).catch(() => undefined);
+      this.shoukaku.connections.delete(guildId);
+      this.shoukaku.players.delete(guildId);
+    } finally {
+      this.leavingVoiceGuilds.delete(guildId);
+    }
+  }
+
+  async handleExternalVoiceDisconnect(guildId: string): Promise<boolean> {
+    if (this.leavingVoiceGuilds.has(guildId)) return false;
+    return this.runGuildOperation(guildId, async () => {
+      if (this.leavingVoiceGuilds.has(guildId)) return false;
+      const guild = this.client.guilds.cache.get(guildId);
+      const botVoiceChannelId = guild ? this.getDiscordBotVoiceChannelId(guild) : undefined;
+      if (botVoiceChannelId) {
+        // Bot was moved to another voice channel or already rejoined.
+        return false;
+      }
+
+      const connection = this.shoukaku.connections.get(guildId);
+      const player = this.shoukaku.players.get(guildId);
+      const queue = this.getQueue(guildId);
+      if (!connection && !player && !queue.current) {
+        return false;
+      }
+
+      console.warn(`[Player] Cleaning up disconnected voice state in guild ${guildId}`);
+      this.invalidatePlayback(guildId);
+      queue.current = null;
+      await this.destroyVoicePlayer(guildId);
+      await this.publishState(guildId);
+      return true;
+    });
+  }
+
   async joinChannel(guildId: string, channelId: string): Promise<Player> {
     const guild = this.client.guilds.cache.get(guildId);
     if (!guild) throw new Error('The bot is not in this Discord server');
@@ -1362,15 +1413,33 @@ export class MusicManager {
 
     let player = this.shoukaku.players.get(guildId);
     if (player) {
-      const activeChannelId = this.shoukaku.connections.get(guildId)?.channelId;
-      if (activeChannelId && activeChannelId !== channelId) {
-        throw new Error('The bot is already active in another voice channel');
+      const connection = this.shoukaku.connections.get(guildId);
+      const botVoiceChannelId = this.getDiscordBotVoiceChannelId(guild);
+      const connectionDead =
+        !connection ||
+        connection.state === Constants.State.DISCONNECTED ||
+        !connection.channelId ||
+        !connection.sessionId ||
+        !connection.serverUpdate;
+      const discordDisconnected = botVoiceChannelId === null;
+
+      if (connectionDead || discordDisconnected) {
+        console.warn(
+          `[Player] Clearing stale/disconnected voice player in guild ${guildId} before joining ${channelId}`
+        );
+        await this.destroyVoicePlayer(guildId);
+        player = undefined;
+      } else {
+        const activeChannelId = connection.channelId;
+        if (activeChannelId && activeChannelId !== channelId) {
+          throw new Error('The bot is already active in another voice channel');
+        }
+        const targetVolume = this.getQueue(guildId).volume;
+        if (player.volume !== targetVolume) {
+          await player.setGlobalVolume(targetVolume);
+        }
+        return player;
       }
-      const targetVolume = this.getQueue(guildId).volume;
-      if (player.volume !== targetVolume) {
-        await player.setGlobalVolume(targetVolume);
-      }
-      return player;
     }
 
     await this.connectLavalink();
@@ -1475,14 +1544,7 @@ export class MusicManager {
         `[Player] Voice WebSocket closed in guild ${guildId}: code=${data.code} byRemote=${data.byRemote} reason=${data.reason}`
       );
       if (data.code === 4014) {
-        void this.runGuildOperation(guildId, async () => {
-          const queue = this.getQueue(guildId);
-          this.invalidatePlayback(guildId);
-          if (queue.current) {
-            queue.current = null;
-            await this.publishState(guildId);
-          }
-        }).catch((error) => {
+        void this.handleExternalVoiceDisconnect(guildId).catch((error) => {
           console.error(`[Player] Failed to clean up state after voice disconnect in guild ${guildId}:`, error);
         });
       }

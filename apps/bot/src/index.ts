@@ -3,6 +3,7 @@
  */
 
 import { Client, GatewayIntentBits, Collection, Events } from 'discord.js';
+import { Constants } from 'shoukaku';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { config } from './config';
 import { BotCommand, QueueTrack } from './types';
@@ -153,6 +154,10 @@ async function main() {
       }
       if (newState.channelId) {
         void presenceSync.syncGuild(newState.guild.id);
+      } else if (oldState.channelId && !musicManager.isLeavingVoice(oldState.guild.id)) {
+        void musicManager.handleExternalVoiceDisconnect(oldState.guild.id).catch((err) => {
+          console.error(`[VoiceState] Failed to clean up disconnected guild ${oldState.guild.id}:`, err);
+        });
       }
     }
   });
@@ -229,7 +234,10 @@ async function main() {
     const memberChannelId = await resolveUserVoiceChannelId(guild, userId);
     if (!memberChannelId) return null;
 
-    const activeChannelId = musicManager.shoukaku.connections.get(guildId)?.channelId;
+    const connection = musicManager.shoukaku.connections.get(guildId);
+    const activeChannelId = connection && connection.state !== Constants.State.DISCONNECTED
+      ? connection.channelId
+      : null;
     if (activeChannelId && activeChannelId !== memberChannelId) return null;
     return memberChannelId;
   };
