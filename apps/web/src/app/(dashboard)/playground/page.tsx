@@ -67,31 +67,41 @@ export default function PlaygroundPage() {
   const [data, setData] = useState<PlaygroundResponse | null>(() => getCached<PlaygroundResponse>('/stats/playground') ?? null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [lines, setLines] = useState<ConnectorLine[]>([]);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const deviceRef = useRef<HTMLDivElement | null>(null);
   const serverRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
 
   const recomputeLines = useCallback((servers: PlaygroundServer[]) => {
-    const canvasEl = canvasRef.current;
+    const stageEl = stageRef.current;
     const deviceEl = deviceRef.current;
-    if (!canvasEl || !deviceEl || servers.length === 0) {
+    if (!stageEl || !deviceEl || servers.length === 0) {
       setLines([]);
       return;
     }
 
-    const cRect = canvasEl.getBoundingClientRect();
+    const sRect = stageEl.getBoundingClientRect();
     const dRect = deviceEl.getBoundingClientRect();
-    const startX = dRect.left - cRect.left + dRect.width / 2;
-    const startY = dRect.bottom - cRect.top;
+    const startX = dRect.left - sRect.left + dRect.width / 2;
+    const startY = dRect.bottom - sRect.top;
 
     const nextLines: ConnectorLine[] = [];
     for (const srv of servers) {
       const nodeEl = serverRefs.current[srv.discord_guild_id];
       if (!nodeEl) continue;
       const nRect = nodeEl.getBoundingClientRect();
-      const endX = nRect.left - cRect.left + nRect.width / 2;
-      const endY = nRect.top - cRect.top;
+      const endX = nRect.left - sRect.left + nRect.width / 2;
+      const endY = nRect.top - sRect.top;
       const path = buildOrthogonalPath(startX, startY, endX, endY);
       nextLines.push({
         id: srv.discord_guild_id,
@@ -101,6 +111,39 @@ export default function PlaygroundPage() {
       });
     }
     setLines(nextLines);
+  }, []);
+
+  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('[data-playground-node]')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: pan.x,
+      originY: pan.y,
+    };
+    setIsPanning(true);
+  }, [pan.x, pan.y]);
+
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    setPan({
+      x: drag.originX + (e.clientX - drag.startX),
+      y: drag.originY + (e.clientY - drag.startY),
+    });
+  }, []);
+
+  const endPan = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setIsPanning(false);
   }, []);
 
   useEffect(() => {
@@ -156,6 +199,7 @@ export default function PlaygroundPage() {
         style={{
           backgroundImage: 'radial-gradient(rgba(255, 255, 255, 0.09) 1px, transparent 1px)',
           backgroundSize: '22px 22px',
+          backgroundPosition: `${pan.x}px ${pan.y}px`,
         }}
       >
         <style>{`
@@ -171,68 +215,80 @@ export default function PlaygroundPage() {
         {/* Interactive Node Canvas */}
         <div
           ref={canvasRef}
-          className="relative flex flex-1 min-h-0 flex-col items-center justify-center overflow-y-auto px-6 pb-28 pt-6"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={endPan}
+          onPointerCancel={endPan}
+          className={`relative flex flex-1 min-h-0 flex-col items-center justify-center overflow-hidden touch-none px-6 pb-28 pt-6 ${
+            isPanning ? 'cursor-grabbing select-none' : 'cursor-grab'
+          }`}
         >
-          {/* SVG Connector Overlay */}
-          <svg
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+          <div
+            ref={stageRef}
+            className="relative flex w-full max-w-5xl flex-col items-center"
+            style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0)` }}
           >
-            <defs>
-              <filter id="stream-glow" x="-20%" y="-20%" width="140%" height="140%">
-                <feGaussianBlur stdDeviation="2.5" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-            </defs>
-            {lines.map((line) => (
-              <g key={line.id}>
-                <path
-                  d={line.path}
-                  fill="none"
-                  stroke={
-                    line.isStreaming
-                      ? 'rgba(16, 185, 129, 0.25)'
-                      : line.isPaused
-                        ? 'rgba(245, 158, 11, 0.35)'
-                        : 'rgba(255, 255, 255, 0.14)'
-                  }
-                  strokeWidth={line.isStreaming ? 2 : 1.5}
-                />
-                {line.isStreaming && (
+            {/* SVG Connector Overlay */}
+            <svg
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+            >
+              <defs>
+                <filter id="stream-glow" x="-20%" y="-20%" width="140%" height="140%">
+                  <feGaussianBlur stdDeviation="2.5" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+              </defs>
+              {lines.map((line) => (
+                <g key={line.id}>
                   <path
                     d={line.path}
                     fill="none"
-                    stroke="#10b981"
-                    strokeWidth={2.5}
-                    strokeLinecap="round"
-                    strokeDasharray="3 9"
-                    filter="url(#stream-glow)"
-                    className="stream-dash"
+                    stroke={
+                      line.isStreaming
+                        ? 'rgba(16, 185, 129, 0.25)'
+                        : line.isPaused
+                          ? 'rgba(245, 158, 11, 0.35)'
+                          : 'rgba(255, 255, 255, 0.14)'
+                    }
+                    strokeWidth={line.isStreaming ? 2 : 1.5}
                   />
-                )}
-              </g>
-            ))}
-          </svg>
+                  {line.isStreaming && (
+                    <path
+                      d={line.path}
+                      fill="none"
+                      stroke="#10b981"
+                      strokeWidth={2.5}
+                      strokeLinecap="round"
+                      strokeDasharray="3 9"
+                      filter="url(#stream-glow)"
+                      className="stream-dash"
+                    />
+                  )}
+                </g>
+              ))}
+            </svg>
 
-          {loadError && !device ? (
-            <div className="relative z-10 rounded-xl border border-red-500/20 bg-red-500/10 px-5 py-3 text-sm text-red-200">
-              {loadError}
-            </div>
-          ) : !device ? (
-            <div className="relative z-10 flex items-center text-sm text-zinc-400">
-              <Icon name="loader" className="mr-2 h-4 w-4 animate-spin" />
-              Loading host topology...
-            </div>
-          ) : (
-            <div className="relative z-10 flex w-full max-w-5xl flex-col items-center gap-24">
-              {/* Root Node: Current Host Device */}
-              <div
-                ref={deviceRef}
-                className="relative w-full max-w-[340px] rounded-xl border border-white/10 bg-[#181818] shadow-2xl"
-              >
+            {loadError && !device ? (
+              <div className="relative z-10 rounded-xl border border-red-500/20 bg-red-500/10 px-5 py-3 text-sm text-red-200">
+                {loadError}
+              </div>
+            ) : !device ? (
+              <div className="relative z-10 flex items-center text-sm text-zinc-400">
+                <Icon name="loader" className="mr-2 h-4 w-4 animate-spin" />
+                Loading host topology...
+              </div>
+            ) : (
+              <div className="relative z-10 flex w-full flex-col items-center gap-24">
+                {/* Root Node: Current Host Device */}
+                <div
+                  ref={deviceRef}
+                  data-playground-node
+                  className="relative w-full max-w-[340px] cursor-default rounded-xl border border-white/10 bg-[#181818] shadow-2xl"
+                >
                 <div className="flex items-start justify-between gap-4 p-4">
                   <div className="flex items-start gap-3.5 min-w-0">
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
@@ -289,6 +345,7 @@ export default function PlaygroundPage() {
                   {servers.map((srv) => (
                     <button
                       key={srv.discord_guild_id}
+                      data-playground-node
                       ref={(el) => {
                         serverRefs.current[srv.discord_guild_id] = el;
                       }}
@@ -370,6 +427,7 @@ export default function PlaygroundPage() {
               )}
             </div>
           )}
+          </div>
         </div>
       </div>
     </div>
