@@ -56,14 +56,13 @@ plugins:
       - MUSIC
       - WEB
     oauth:
-      enabled: false
-      # If enabling OAuth later with youtube-source >= 7e11ffa, configure per-client tokens:
-      # tv:
-      #   refreshToken: "${YOUTUBE_OAUTH_REFRESH_TOKEN:}"
-      #   skipInitialization: true
-      # vr:
-      #   refreshToken: "${YOUTUBE_VR_OAUTH_REFRESH_TOKEN:}"
-      #   skipInitialization: true
+      enabled: ${YOUTUBE_OAUTH_ENABLED:false}
+      tv:
+        refreshToken: "${YOUTUBE_OAUTH_REFRESH_TOKEN:}"
+        skipInitialization: true
+      vr:
+        refreshToken: "${YOUTUBE_VR_OAUTH_REFRESH_TOKEN:}"
+        skipInitialization: true
     remoteCipher:
       url: "http://yt-cipher:8001"
       password: "${YT_CIPHER_API_TOKEN:}"
