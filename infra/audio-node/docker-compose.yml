@@ -23,6 +23,7 @@ services:
       - YT_CIPHER_API_TOKEN=${YT_CIPHER_API_TOKEN}
     volumes:
       - ../lavalink/application.yml:/opt/Lavalink/application.yml:ro
+      - audio_cache:/cache/audio:ro
     ports:
       - "${BIND_IP}:2333:2333"
     healthcheck:
@@ -39,9 +40,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.agent
-    image: beehive-node-agent:1.0
+      args:
+        INSTALL_YTDLP: ${INSTALL_YTDLP:-false}
+    image: beehive-node-agent:1.1
     container_name: beehive-node-agent
     restart: unless-stopped
+    shm_size: 256m
     environment:
       - NODE_ID=${NODE_ID}
       - NODE_LABEL=${NODE_LABEL}
@@ -52,8 +56,15 @@ services:
       - NODE_AGENT_TOKEN=${NODE_AGENT_TOKEN}
       - AGENT_PORT=9100
       - DISK_PATH=/host-root
+      - CACHE_ENABLED=${CACHE_ENABLED:-true}
+      - CACHE_DIR=/cache/audio
+      - CACHE_MAX_BYTES=${CACHE_MAX_BYTES:-3221225472}
+      - CACHE_MAX_FILES=${CACHE_MAX_FILES:-250}
+      - ENABLE_FETCH=${ENABLE_FETCH:-false}
+      - FETCH_TMP_DIR=/dev/shm
     volumes:
       - /:/host-root:ro
+      - audio_cache:/cache/audio
     ports:
       - "${BIND_IP}:9100:9100"
     healthcheck:
@@ -63,6 +74,9 @@ services:
       retries: 5
     networks:
       - audio
+
+volumes:
+  audio_cache:
 
 networks:
   audio:

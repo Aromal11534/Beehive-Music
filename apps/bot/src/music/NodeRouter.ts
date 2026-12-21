@@ -115,10 +115,10 @@ export interface ClusterSnapshotNode {
 }
 
 const REGION_DISTANCE_SCORE: Record<string, Record<string, number>> = {
-  in: { in: 1.0, au: 0.45, eu: 0.4, na: 0.25, local: 0.9 },
-  au: { au: 1.0, in: 0.45, na: 0.4, eu: 0.25, local: 0.9 },
-  na: { na: 1.0, eu: 0.65, au: 0.4, in: 0.25, local: 0.9 },
-  eu: { eu: 1.0, na: 0.7, in: 0.45, au: 0.25, local: 0.9 },
+  in: { in: 1.0, au: 0.35, eu: 0.35, na: 0.15, local: 0.9 },
+  au: { au: 1.0, in: 0.35, na: 0.3, eu: 0.2, local: 0.9 },
+  na: { na: 1.0, eu: 0.65, au: 0.3, in: 0.15, local: 0.9 },
+  eu: { eu: 1.0, na: 0.7, in: 0.35, au: 0.2, local: 0.9 },
   local: { local: 1.0, in: 0.9, au: 0.9, na: 0.9, eu: 0.9 },
 };
 
@@ -128,6 +128,14 @@ const WEIGHTS = {
   capacity: 0.20,
   audioHealth: 0.15,
   delivery: 0.05,
+};
+
+const GEO_WEIGHTS = {
+  geo: 0.55,
+  cpuRam: 0.20,
+  capacity: 0.15,
+  audioHealth: 0.07,
+  delivery: 0.03,
 };
 
 function clamp01(value: number): number {
@@ -144,9 +152,12 @@ export function normalizeRegionHint(hint?: string | null): NodeRegion | null {
     v.includes('india') ||
     v.includes('mumbai') ||
     v.includes('singapore') ||
+    v.includes('seas') ||
+    v.includes('south-east-asia') ||
+    v.includes('southeastasia') ||
     v.includes('hongkong') ||
     v.includes('hong-kong') ||
-    ['in', 'lk', 'bd', 'pk', 'np', 'sg', 'my', 'th', 'id', 'vn', 'ae'].includes(v)
+    ['in', 'lk', 'bd', 'pk', 'np', 'sg', 'my', 'th', 'id', 'vn', 'ae', 'sgp', 'maa', 'bom', 'del', 'hyd', 'blr'].includes(v)
   ) {
     return 'in';
   }
@@ -187,6 +198,38 @@ export function normalizeRegionHint(hint?: string | null): NodeRegion | null {
     return 'na';
   }
   return null;
+}
+
+/**
+ * Return true only for real YouTube IP/bot-check/rate-limit errors, NOT
+ * per-video errors like "This video is not available" or "Video unavailable"
+ * (which also throw AllClientsFailedException).
+ */
+export function isYouTubeIpBlockError(message: string, cause = ''): boolean {
+  const combined = `${message}\n${cause}`.toLowerCase();
+  if (!combined.trim()) return false;
+
+  // Explicit bot-check / rate-limit signals override generic unavailability text.
+  const isBotOrRateLimit =
+    combined.includes('sign in to confirm') ||
+    combined.includes('not a bot') ||
+    combined.includes('bot mitigations') ||
+    combined.includes('too many requests') ||
+    combined.includes('http 429') ||
+    combined.includes('status code 429');
+  if (isBotOrRateLimit) return true;
+
+  // Generic per-video unavailability (deleted, region-locked, private, copyright).
+  const isVideoUnavailable =
+    combined.includes('this video is not available') ||
+    combined.includes('video unavailable') ||
+    combined.includes('private video') ||
+    combined.includes('members-only') ||
+    combined.includes('copyright') ||
+    combined.includes('has been removed');
+  if (isVideoUnavailable) return false;
+
+  return combined.includes('requires login');
 }
 
 export class NodeRouter {
@@ -294,6 +337,12 @@ export class NodeRouter {
     state.ytBlockedUntil = Date.now() + durationMs;
   }
 
+  public clearYouTubeBlocked(name: string): void {
+    const state = this.states.get(name);
+    if (!state) return;
+    state.ytBlockedUntil = 0;
+  }
+
   public isNodeYouTubeBlocked(name: string, now = Date.now()): boolean {
     const state = this.states.get(name);
     return Boolean(state && state.ytBlockedUntil > now);
@@ -302,6 +351,13 @@ export class NodeRouter {
   public isAnyDatacenterYouTubeBlocked(now = Date.now()): boolean {
     for (const state of this.states.values()) {
       if (!state.config.isResidential && state.ytBlockedUntil > now) return true;
+    }
+    return false;
+  }
+
+  public hasOnlineResidentialRelay(): boolean {
+    for (const state of this.states.values()) {
+      if (state.config.isResidential && state.agentOnline) return true;
     }
     return false;
   }
@@ -327,12 +383,13 @@ export class NodeRouter {
     const now = options.now ?? Date.now();
     const { config } = state;
 
+    const relayActive = this.hasOnlineResidentialRelay();
     let ineligibleReason: string | undefined;
     if (options.excludeNodes?.has(config.name)) {
       ineligibleReason = 'excluded';
     } else if (!state.connected) {
       ineligibleReason = 'disconnected';
-    } else if (options.isYouTube && state.ytBlockedUntil > now) {
+    } else if (options.isYouTube && !relayActive && state.ytBlockedUntil > now) {
       ineligibleReason = 'youtube_blocked';
     } else if (state.metrics && state.metrics.cpu_percent >= 90) {
       ineligibleReason = 'cpu_overloaded';
@@ -345,6 +402,8 @@ export class NodeRouter {
     }
 
     // 1. Geo / RTT proximity (0..1)
+    // When a user/voice region hint is known, prioritize true geographic proximity
+    // over hub-relative agent RTT (otherwise the hub's own host always wins).
     const desiredRegion = normalizeRegionHint(options.regionHint);
     const geoScore = desiredRegion
       ? (REGION_DISTANCE_SCORE[desiredRegion]?.[config.region] ?? 0.5)
@@ -352,7 +411,7 @@ export class NodeRouter {
     const rttScore = state.agentRttMs === null
       ? 0.7
       : clamp01(1 - (state.agentRttMs - 5) / 350);
-    const geoRtt = desiredRegion ? (geoScore * 0.7 + rttScore * 0.3) : (rttScore * 0.6 + geoScore * 0.4);
+    const geoRtt = desiredRegion ? geoScore : (rttScore * 0.6 + geoScore * 0.4);
 
     // 2. CPU / RAM headroom (0..1)
     const cpuPct = state.metrics
@@ -381,19 +440,21 @@ export class NodeRouter {
       ? 0.75
       : clamp01(1 - (state.deliveryLatencyMs - 50) / 2450);
 
-    // Residential fallback bonus when datacenter nodes hit YouTube bot-blocks
+    // Residential fallback bonus only when relay is unavailable and a datacenter node is YT-blocked
     const residentialBonus =
-      options.isYouTube && config.isResidential && this.isAnyDatacenterYouTubeBlocked(now)
-        ? 6
+      options.isYouTube && !relayActive && config.isResidential && this.isAnyDatacenterYouTubeBlocked(now)
+        ? 45
         : 0;
 
-    const rawScore =
-      100 * (
-        WEIGHTS.geoRtt * geoRtt +
-        WEIGHTS.cpuRam * cpuRam +
-        WEIGHTS.capacity * capacity +
-        WEIGHTS.audioHealth * audioHealth +
-        WEIGHTS.delivery * delivery
+    const w = desiredRegion ? GEO_WEIGHTS : WEIGHTS;
+    const rawScore = !state.connected
+      ? 0
+      : 100 * (
+        (desiredRegion ? GEO_WEIGHTS.geo : WEIGHTS.geoRtt) * geoRtt +
+        w.cpuRam * cpuRam +
+        w.capacity * capacity +
+        w.audioHealth * audioHealth +
+        w.delivery * delivery
       ) + residentialBonus;
 
     return {
@@ -467,6 +528,7 @@ export class NodeRouter {
   }
 
   public getSnapshot(now = Date.now()): ClusterSnapshotNode[] {
+    const relayActive = this.hasOnlineResidentialRelay();
     return [...this.states.values()].map((state) => {
       const breakdown = this.scoreNode(state, { now });
       const sent = state.stats.frameSent ?? 0;
@@ -495,7 +557,7 @@ export class NodeRouter {
         rtt_ms: state.agentRttMs,
         delivery_ms: state.deliveryLatencyMs,
         frame_deficit_ratio: sent > 0 ? Math.round((bad / sent) * 1000) / 1000 : 0,
-        yt_blocked: state.ytBlockedUntil > now,
+        yt_blocked: relayActive ? false : state.ytBlockedUntil > now,
         uptime_s: state.metrics?.uptime_s ?? 0,
       };
     });

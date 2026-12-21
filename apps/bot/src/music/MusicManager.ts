@@ -7,10 +7,11 @@ import { Client } from 'discord.js';
 import { Shoukaku, Connectors, Constants, Player, LoadType, type FilterOptions, type LavalinkResponse, type Node, type NodeOption, type Track, type TrackEndEvent, type TrackExceptionEvent } from 'shoukaku';
 import { config } from '../config';
 import { QueueManager, QueueSnapshot } from './QueueManager';
-import { NodeRouter } from './NodeRouter';
+import { NodeRouter, isYouTubeIpBlockError } from './NodeRouter';
 import { FilterPreset, QueueTrack, GuildPlayerState } from '../types';
 import { RedisService } from '../services/RedisService';
 import { AudioCacheService, isPrivateOrLocalHostname } from '../services/AudioCacheService';
+import { AudioRelayService, extractYouTubeVideoId } from '../services/AudioRelayService';
 import { getArtworkUrl } from '../utils/helpers';
 
 const FILTER_PRESETS: Record<FilterPreset, FilterOptions | null> = {
@@ -135,6 +136,7 @@ export class MusicManager {
   private trackStartRequestedAt = new Map<string, number>();
   private connectPromise: Promise<void> | null = null;
   private nodeReconnectTimers = new Map<string, NodeJS.Timeout>();
+  private guildRegionHints = new Map<string, string>();
   private playbackAttempts = new Map<string, PlaybackAttempt>();
   private consecutivePlaybackFailures = new Map<string, number>();
   private playbackGenerations = new Map<string, number>();
@@ -150,6 +152,7 @@ export class MusicManager {
     { path: string; encoded: string; cachedAt: number; maxDurationMs?: number }
   >();
   private readonly audioCache: AudioCacheService;
+  private readonly audioRelay: AudioRelayService;
   private youtubeBlockedUntil: number = 0;
   private trackAnnounceHandler?: (guildId: string, track: QueueTrack) => Promise<void> | void;
   private stateChangeHandler?: (guildId: string, state: GuildPlayerState) => Promise<void> | void;
@@ -190,12 +193,31 @@ export class MusicManager {
   }
 
   private getGuildRegionHint(guildId: string): string | null {
+    const webHint = this.guildRegionHints.get(guildId);
+    if (webHint) return webHint;
+
     const guild = this.client?.guilds?.cache?.get?.(guildId);
     const channel = guild?.members?.me?.voice?.channel;
     if (channel && 'rtcRegion' in channel && channel.rtcRegion) {
       return channel.rtcRegion;
     }
+
+    const endpoint = this.shoukaku?.connections?.get?.(guildId)?.serverUpdate?.endpoint;
+    if (endpoint) {
+      return endpoint;
+    }
     return null;
+  }
+
+  private async refreshGuildRegionHint(guildId: string): Promise<void> {
+    try {
+      const hint = await this.redis.get(`beehive:guild:${guildId}:region_hint`);
+      if (hint && hint.trim()) {
+        this.guildRegionHints.set(guildId, hint.trim());
+      }
+    } catch {
+      // Non-fatal Redis lookup
+    }
   }
 
   constructor(client: Client, redis: RedisService, options?: { audioCache?: AudioCacheService }) {
@@ -206,13 +228,32 @@ export class MusicManager {
       maxFiles: config.audioCacheMaxFiles,
       maxBytes: config.audioCacheMaxBytes,
     });
+    this.audioRelay = new AudioRelayService(config.lavalinkNodes, config.nodeAgentToken);
 
     this.nodeRouter = new NodeRouter(config.lavalinkNodes, config.nodeAgentToken);
     this.nodes = this.nodeRouter.getShoukakuNodes();
     this.nodeRouter.setPublishCallback(async (snapshot, assignments) => {
+      const liveAssignments: Record<string, string> = { ...assignments };
+      const livePlayingByNode = new Map<string, number>();
+
+      for (const [guildId, player] of this.shoukaku.players.entries()) {
+        const nodeName = player.node?.name;
+        if (!nodeName) continue;
+        liveAssignments[guildId] = nodeName;
+        this.nodeRouter.assignGuild(guildId, nodeName);
+        if (player.track && !player.paused) {
+          livePlayingByNode.set(nodeName, (livePlayingByNode.get(nodeName) ?? 0) + 1);
+        }
+      }
+
+      const syncedSnapshot = snapshot.map((node) => ({
+        ...node,
+        active_players: Math.max(node.active_players, livePlayingByNode.get(node.name) ?? 0),
+      }));
+
       await this.redis.set(
         'beehive:cluster:nodes',
-        JSON.stringify({ updated_at: Math.floor(Date.now() / 1000), nodes: snapshot, assignments }),
+        JSON.stringify({ updated_at: Math.floor(Date.now() / 1000), nodes: syncedSnapshot, assignments: liveAssignments }),
         20
       );
     });
@@ -359,7 +400,17 @@ export class MusicManager {
     const nodes = this.getConnectedNodes();
     if (nodes.length === 0) throw new Error('No Lavalink nodes available');
 
-    for (const node of nodes) {
+    // Prefer the residential node first for YouTube metadata lookups (small JSON)
+    // to avoid retrying blocked datacenter endpoints; audio still streams via VPS SSD cache.
+    const isYouTubeLookup = /^(ytmsearch|ytsearch):/i.test(identifier) || /youtu(\.be|be\.com)/i.test(identifier);
+    const orderedNodes = isYouTubeLookup
+      ? [
+          ...nodes.filter((n) => this.audioRelay.isResidentialNode(n.name)),
+          ...nodes.filter((n) => !this.audioRelay.isResidentialNode(n.name)),
+        ]
+      : nodes;
+
+    for (const node of orderedNodes) {
       try {
         const result = await node.rest.resolve(identifier);
         if (result && result.loadType !== LoadType.EMPTY && result.loadType !== LoadType.ERROR) {
@@ -530,8 +581,13 @@ export class MusicManager {
     return track.maxDurationMs ? null : track.encoded ?? null;
   }
 
-  private async resolveLocalCacheOnNode(node: Node, track: QueueTrack, cachedPath: string): Promise<string | null> {
-    if (!this.audioCache.hasFile(cachedPath)) return null;
+  private async resolveLocalCacheOnNode(
+    node: Node,
+    track: QueueTrack,
+    cachedPath: string,
+    skipLocalFsCheck = false
+  ): Promise<string | null> {
+    if (!skipLocalFsCheck && !this.audioCache.hasFile(cachedPath)) return null;
     try {
       const result = await node.rest.resolve(cachedPath);
       if (result?.loadType !== LoadType.TRACK || !result.data.encoded) return null;
@@ -544,12 +600,14 @@ export class MusicManager {
       }
 
       const localEncoded = result.data.encoded;
-      this.preloadedLocalAudio.set(track, {
-        path: cachedPath,
-        encoded: localEncoded,
-        cachedAt: Date.now(),
-        maxDurationMs: track.maxDurationMs,
-      });
+      if (!skipLocalFsCheck) {
+        this.preloadedLocalAudio.set(track, {
+          path: cachedPath,
+          encoded: localEncoded,
+          cachedAt: Date.now(),
+          maxDurationMs: track.maxDurationMs,
+        });
+      }
       if (!track.encoded) track.encoded = localEncoded;
       track.preloadedAt = Date.now();
       track.preloadedMaxDurationMs = track.maxDurationMs;
@@ -584,8 +642,28 @@ export class MusicManager {
   ): Promise<{ encoded: string; localPath?: string } | null> {
     const track = attempt.track;
     const trackKey = track.identifier ? `${track.source}:${track.identifier}` : track.encoded;
+    const useRelayForNode =
+      this.audioRelay.isEnabled() &&
+      this.audioRelay.hasCacheAgent(node.name) &&
+      this.nodeRouter.hasOnlineResidentialRelay();
 
-    if (this.audioCache.isEnabled()) {
+    if (useRelayForNode) {
+      const initialYtId = extractYouTubeVideoId(track);
+      const initialRelayTag = initialYtId ? `relay:${node.name}:${initialYtId}` : null;
+      if (initialYtId && initialRelayTag && !attempt.triedTracks.has(initialRelayTag)) {
+        const hitPath = await this.audioRelay.checkNodeCache(node.name, initialYtId);
+        if (!this.isCurrentAttempt(guildId, attempt)) return null;
+        if (hitPath) {
+          const localEncoded = await this.resolveLocalCacheOnNode(node, track, hitPath, true);
+          if (localEncoded) {
+            return { encoded: localEncoded, localPath: initialRelayTag };
+          }
+          await this.audioRelay.deleteNodeCache(node.name, initialYtId);
+        }
+      }
+    }
+
+    if (this.audioCache.isEnabled() && !useRelayForNode) {
       const localEntry = this.preloadedLocalAudio.get(track);
       if (
         localEntry &&
@@ -616,7 +694,39 @@ export class MusicManager {
       : await this.resolveAndApplyTrack(node, track, { deadline: attempt.deadline });
     if (!metadataEncoded || !this.isCurrentAttempt(guildId, attempt)) return null;
 
-    if (this.audioCache.isEnabled()) {
+    if (useRelayForNode) {
+      const ytId = extractYouTubeVideoId(track);
+      const relayTag = ytId ? `relay:${node.name}:${ytId}` : null;
+      const canRelay =
+        ytId &&
+        relayTag &&
+        !attempt.triedTracks.has(relayTag) &&
+        (!track.duration || track.duration <= MAX_IMMEDIATE_CACHE_DURATION_MS) &&
+        Date.now() + 2000 < attempt.deadline;
+      if (canRelay && ytId && relayTag) {
+        attempt.triedTracks.add(relayTag);
+        if (this.bufferingProgress.has(guildId)) {
+          this.setBufferingProgress(guildId, 25);
+          void this.publishState(guildId);
+        }
+        const relayedPath = await this.audioRelay.ensureCachedOnNode(node.name, ytId);
+        if (!this.isCurrentAttempt(guildId, attempt)) return null;
+        if (relayedPath) {
+          if (this.bufferingProgress.has(guildId)) {
+            this.setBufferingProgress(guildId, 95);
+            void this.publishState(guildId);
+          }
+          const localEncoded = await this.resolveLocalCacheOnNode(node, track, relayedPath, true);
+          if (!this.isCurrentAttempt(guildId, attempt)) return null;
+          if (localEncoded) {
+            return { encoded: localEncoded, localPath: relayTag };
+          }
+          await this.audioRelay.deleteNodeCache(node.name, ytId);
+        }
+      }
+    }
+
+    if (this.audioCache.isEnabled() && !useRelayForNode) {
       const diskPathAfterResolve = this.audioCache.findCachedFile(track);
       if (diskPathAfterResolve && !attempt.triedTracks.has(`local:${diskPathAfterResolve}`)) {
         const localEncoded = await this.resolveLocalCacheOnNode(node, track, diskPathAfterResolve);
@@ -754,7 +864,9 @@ export class MusicManager {
       while (cursor < targets.length) {
         const track = targets[cursor++];
         if (!track || !this.queues.has(guildId)) return;
-        const node = this.getConnectedNodes()[0];
+        const connected = this.getConnectedNodes();
+        const assignedName = this.nodeRouter.getAssignedNode(guildId);
+        const node = (assignedName ? connected.find((n) => n.name === assignedName) : undefined) ?? connected[0];
         if (!node) return;
         if (this.isPreloadFresh(track) || this.preloadingTracks.has(track)) continue;
 
@@ -774,7 +886,25 @@ export class MusicManager {
             continue;
           }
 
-          if (this.audioCache.isEnabled()) {
+          const useRelay =
+            this.audioRelay.isEnabled() &&
+            this.audioRelay.hasCacheAgent(node.name) &&
+            this.nodeRouter.hasOnlineResidentialRelay();
+          if (useRelay) {
+            const ytId = extractYouTubeVideoId(track);
+            if (ytId) {
+              const relayedPath = await this.audioRelay.ensureCachedOnNode(node.name, ytId);
+              const localEncoded = relayedPath
+                ? await this.resolveLocalCacheOnNode(node, track, relayedPath, true)
+                : null;
+              if (localEncoded) {
+                audioCachedCount++;
+                updated = true;
+              } else {
+                this.preloadCooldownUntil.set(track, Date.now() + PRELOAD_FAILURE_COOLDOWN_MS);
+              }
+            }
+          } else if (this.audioCache.isEnabled()) {
             const cachedPath = await this.audioCache.ensureCached(track);
             const activeNode = this.getConnectedNodes()[0] ?? node;
             const localEncoded = cachedPath
@@ -840,6 +970,7 @@ export class MusicManager {
       player.node = targetNode;
       await player.sendServerUpdate(connection);
       await player.setGlobalVolume(this.getQueue(guildId).volume);
+      this.nodeRouter.assignGuild(guildId, targetNode.name);
       console.log(`[Player] Migrated guild ${guildId} to node ${targetNode.name}`);
       return true;
     } catch (error) {
@@ -889,6 +1020,7 @@ export class MusicManager {
 
         await this.submitStream(guildId, player, attempt, resolved.encoded, resolved.localPath);
         if (!this.isCurrentAttempt(guildId, attempt)) return false;
+        this.nodeRouter.assignGuild(guildId, player.node?.name ?? node.name);
         this.setBufferingProgress(guildId, null);
         console.log(`[Player] Sent ${attempt.track.title} to node ${node.name} in guild ${guildId}`);
         await this.publishState(guildId);
@@ -919,14 +1051,19 @@ export class MusicManager {
     this.releaseStreamResources(attempt.stream);
     const stream: StreamSubmission = { id: randomUUID(), encoded, localPath, started: false, playing: false, failed: false };
     attempt.stream = stream;
-    attempt.triedTracks.add(encoded);
-    if (localPath) {
-      attempt.triedTracks.add(`local:${localPath}`);
-      this.audioCache.markInUse(localPath, true);
-    } else if (attempt.track.identifier) {
-      attempt.triedTracks.add(`${attempt.track.source}:${attempt.track.identifier}`);
+    if (localPath && localPath.startsWith('relay:')) {
+      attempt.triedTracks.add(localPath);
+    } else {
+      attempt.triedTracks.add(encoded);
+      if (localPath) {
+        attempt.triedTracks.add(`local:${localPath}`);
+        this.audioCache.markInUse(localPath, true);
+      } else if (attempt.track.identifier) {
+        attempt.triedTracks.add(`${attempt.track.source}:${attempt.track.identifier}`);
+      }
     }
     this.seekGuards.delete(guildId);
+    this.trackStartRequestedAt.set(guildId, Date.now());
     await player.playTrack({
       track: { encoded, userData: { playId: stream.id } },
       position: 0,
@@ -994,8 +1131,15 @@ export class MusicManager {
     if (!this.isCurrentAttempt(guildId, attempt) || attempt.stream !== stream || stream.failed) return;
     this.releaseStreamResources(stream);
     if (stream.localPath) {
-      this.preloadedLocalAudio.delete(attempt.track);
-      this.audioCache.removeFile(stream.localPath);
+      if (stream.localPath.startsWith('relay:')) {
+        const [, relayNode, relayYtId] = stream.localPath.split(':');
+        if (relayNode && relayYtId) {
+          void this.audioRelay.deleteNodeCache(relayNode, relayYtId);
+        }
+      } else {
+        this.preloadedLocalAudio.delete(attempt.track);
+        this.audioCache.removeFile(stream.localPath);
+      }
     }
     if (stream.playing) attempt.deadline = Date.now() + PLAYBACK_RECOVERY_BUDGET_MS;
     stream.failed = true;
@@ -1450,6 +1594,8 @@ export class MusicManager {
       console.warn(`[Player] Cleaning up disconnected voice state in guild ${guildId}`);
       this.invalidatePlayback(guildId);
       queue.current = null;
+      this.nodeRouter.clearGuildAssignment(guildId);
+      this.trackStartRequestedAt.delete(guildId);
       await this.destroyVoicePlayer(guildId);
       await this.publishState(guildId);
       return true;
@@ -1507,6 +1653,7 @@ export class MusicManager {
 
     await this.connectLavalink();
 
+    await this.refreshGuildRegionHint(guildId);
     const chosenName = this.nodeRouter.selectNode({
       guildId,
       regionHint: this.getGuildRegionHint(guildId),
@@ -1534,10 +1681,13 @@ export class MusicManager {
     if (player.node?.name) {
       this.nodeRouter.assignGuild(guildId, player.node.name);
     }
-    this.trackStartRequestedAt.set(guildId, Date.now());
 
     // Set up event handlers
     player.on('start', async (data) => {
+      if (player.node?.name) {
+        this.nodeRouter.assignGuild(guildId, player.node.name);
+        this.nodeRouter.clearYouTubeBlocked(player.node.name);
+      }
       const requestedAt = this.trackStartRequestedAt.get(guildId);
       if (requestedAt) {
         this.nodeRouter.recordDeliveryLatency(player.node.name, Date.now() - requestedAt);
@@ -1598,15 +1748,10 @@ export class MusicManager {
     player.on('exception', (error: PlaybackException) => {
       const nodeName = player.node.name;
       const exceptionMessage = error.exception?.message || error.message || '';
+      const exceptionCause = error.exception?.cause || '';
       console.error(`[Player] Exception on node ${nodeName} in guild ${guildId}:`, error);
 
-      if (
-        exceptionMessage.includes('All clients failed') ||
-        exceptionMessage.includes('bot') ||
-        exceptionMessage.includes('403') ||
-        exceptionMessage.includes('requires login') ||
-        exceptionMessage.includes('Sign in')
-      ) {
+      if (isYouTubeIpBlockError(exceptionMessage, exceptionCause) && !this.nodeRouter.hasOnlineResidentialRelay()) {
         this.markYouTubeBlocked(exceptionMessage, nodeName);
       }
 

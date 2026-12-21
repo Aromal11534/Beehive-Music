@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { NodeRouter, normalizeRegionHint } = require('../src/music/NodeRouter');
+const { NodeRouter, normalizeRegionHint, isYouTubeIpBlockError } = require('../src/music/NodeRouter');
 
 function makeConfigs() {
   return [
@@ -64,7 +64,25 @@ test('normalizeRegionHint maps Discord voice regions and country codes', () => {
   assert.equal(normalizeRegionHint('rotterdam'), 'na');
   assert.equal(normalizeRegionHint('IN'), 'in');
   assert.equal(normalizeRegionHint('AU'), 'au');
+  assert.equal(normalizeRegionHint('seas.discord.media:443/123'), 'in');
   assert.equal(normalizeRegionHint('automatic'), null);
+});
+
+test('selectNode routes Indian / seas users to in-oci over hub-local au-ovh even with higher hub RTT', () => {
+  const router = new NodeRouter(makeConfigs());
+  for (const name of ['au-ovh', 'in-oci', 'na-ovh', 'in-home']) {
+    router.setConnected(name, true);
+  }
+  // Simulate hub-relative RTTs from Sydney (au-ovh=5ms, in-oci=320ms, na-ovh=420ms, in-home=580ms)
+  router.states.get('au-ovh').agentRttMs = 5;
+  router.states.get('in-oci').agentRttMs = 320;
+  router.states.get('na-ovh').agentRttMs = 420;
+  router.states.get('in-home').agentRttMs = 580;
+
+  assert.equal(router.selectNode({ guildId: 'g-in-web', regionHint: 'IN' }), 'in-oci');
+  assert.equal(router.selectNode({ guildId: 'g-seas', regionHint: 'seas.discord.media:443/1439599116668768321' }), 'in-oci');
+  assert.equal(router.selectNode({ guildId: 'g-au', regionHint: 'AU' }), 'au-ovh');
+  assert.equal(router.selectNode({ guildId: 'g-us', regionHint: 'US' }), 'na-ovh');
 });
 
 test('selectNode prefers closest region when nodes are equally healthy', () => {
@@ -125,4 +143,40 @@ test('getSnapshot exposes live node metrics and frame deficit ratio', () => {
   assert.equal(au.delivery_ms, 420);
   assert.equal(au.frame_deficit_ratio, 0.015);
   assert.equal(au.connected, true);
+});
+
+test('isYouTubeIpBlockError ignores unavailable videos and matches real bot/rate blocks', () => {
+  assert.equal(
+    isYouTubeIpBlockError(
+      'All clients failed to load the item.',
+      'Client [ANDROID_VR] failed: This video is not available\nClient [WEB] failed: Video unavailable'
+    ),
+    false
+  );
+  assert.equal(
+    isYouTubeIpBlockError('All clients failed', 'Client [WEB] failed: Sign in to confirm you are not a bot'),
+    true
+  );
+  assert.equal(isYouTubeIpBlockError('HTTP 429 Too Many Requests'), true);
+});
+
+test('clearYouTubeBlocked restores a node once playback succeeds', () => {
+  const router = new NodeRouter(makeConfigs());
+  router.markYouTubeBlocked('au-ovh', 60_000);
+  assert.equal(router.isNodeYouTubeBlocked('au-ovh'), true);
+  router.clearYouTubeBlocked('au-ovh');
+  assert.equal(router.isNodeYouTubeBlocked('au-ovh'), false);
+});
+
+test('selectNode prioritizes residential node for YouTube once a datacenter node is blocked and disconnected score is 0', () => {
+  const router = new NodeRouter(makeConfigs());
+  for (const name of ['au-ovh', 'in-oci', 'na-ovh', 'in-home']) {
+    router.setConnected(name, true);
+  }
+  router.markYouTubeBlocked('in-oci', 60_000);
+  assert.equal(router.selectNode({ guildId: 'g-yt', regionHint: 'sydney', isYouTube: true }), 'in-home');
+
+  router.setConnected('na-ovh', false);
+  const na = router.getSnapshot().find((n) => n.name === 'na-ovh');
+  assert.equal(na.score, 0);
 });

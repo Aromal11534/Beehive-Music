@@ -159,6 +159,15 @@ def _valid_request_id(payload: object) -> str | None:
         return None
 
 
+async def _record_region_hint(request: Request, guild_id: str) -> None:
+    country = (request.headers.get("cf-ipcountry") or "").strip().upper()
+    if len(country) == 2 and country.isalpha() and country not in {"XX", "T1"}:
+        try:
+            await redis_client.set(f"beehive:guild:{guild_id}:region_hint", country, ex=86400)
+        except Exception:
+            pass
+
+
 # ── Endpoints ────────────────────────────────────────────
 
 @router.get("/{guild_id}", response_model=PlayerStateResponse)
@@ -187,6 +196,7 @@ async def search_tracks(
 ):
     """Search for tracks via the bot's Lavalink connection."""
     await require_guild_access_by_discord_id(data.guild_id, current_user, db)
+    await _record_region_hint(request, data.guild_id)
     request_id = str(uuid.uuid4())
     result_key = f"search_result:{request_id}"
 
@@ -233,6 +243,7 @@ async def play_track(
 ):
     """Send a play/queue request to the bot via Redis."""
     guild = await require_guild_access_by_discord_id(data.guild_id, current_user, db)
+    await _record_region_hint(request, data.guild_id)
     if not current_user.discord_id:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

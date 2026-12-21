@@ -1,4 +1,9 @@
 FROM python:3.12-alpine
+ARG INSTALL_YTDLP=false
+RUN if [ "$INSTALL_YTDLP" = "true" ]; then \
+      apk add --no-cache nodejs && \
+      pip install --no-cache-dir "yt-dlp[default]"; \
+    fi
 WORKDIR /app
 COPY agent.py /app/agent.py
 EXPOSE 9100
