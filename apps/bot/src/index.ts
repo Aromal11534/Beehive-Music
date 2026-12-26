@@ -20,6 +20,7 @@ import {
   announceTrackToBoundChannel,
   handleButtonInteraction,
   handleSelectMenuInteraction,
+  syncBoundChannelAnnouncement,
 } from './handlers/componentHandler';
 
 // Extend Client to hold commands
@@ -111,9 +112,12 @@ async function main() {
   musicManager.setTrackAnnounceHandler((guildId) =>
     announceTrackToBoundChannel(client, musicManager, guildId)
   );
-  musicManager.setStateChangeHandler((guildId, state) =>
-    presenceSync.syncGuild(guildId, state)
-  );
+  musicManager.setStateChangeHandler((guildId, state) => {
+    void presenceSync.syncGuild(guildId, state);
+    void syncBoundChannelAnnouncement(guildId, state).catch((err) => {
+      console.warn(`[Player] Failed to sync bound channel card for guild ${guildId}:`, err);
+    });
+  });
 
   // Inject music manager into commands
   bindCommandsMusicManager(musicManager);
@@ -184,7 +188,11 @@ async function main() {
   // Event: Interaction (slash commands, playback buttons, search select menu)
   client.on(Events.InteractionCreate, async (interaction) => {
     try {
-      if (interaction.isChatInputCommand()) {
+      if (interaction.isAutocomplete()) {
+        const command = client.commands.get(interaction.commandName);
+        if (!command?.autocomplete) return;
+        await command.autocomplete(interaction);
+      } else if (interaction.isChatInputCommand()) {
         const command = client.commands.get(interaction.commandName);
         if (!command) return;
         await command.execute(interaction);

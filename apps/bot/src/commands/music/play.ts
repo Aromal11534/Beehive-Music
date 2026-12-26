@@ -2,7 +2,15 @@
  * /play, /playnext, /join — Track & playlist playback and voice join commands
  */
 
-import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember } from 'discord.js';
+import {
+  AutocompleteInteraction,
+  ChatInputCommandInteraction,
+  GuildMember,
+  InteractionEditReplyOptions,
+  Message,
+  SlashCommandBuilder,
+} from 'discord.js';
+import { registerAnnouncementMessage, setFallbackTextChannel } from '../../handlers/componentHandler';
 import { LoadType, type Track } from 'shoukaku';
 import { BotCommand, QueueTrack } from '../../types';
 import { MusicManager } from '../../music/MusicManager';
@@ -18,6 +26,89 @@ import { internalApi } from '../../services/InternalApiService';
 
 let musicManager: MusicManager;
 export function setMusicManager(mm: MusicManager) { musicManager = mm; }
+
+const autocompleteSeq = new Map<string, number>();
+
+function formatTrackDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const totalSec = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function toAutocompleteChoices(tracks: Track[]): Array<{ name: string; value: string }> {
+  return tracks.slice(0, 10).map((t) => {
+    const duration = formatTrackDuration(t.info.length);
+    const author = t.info.author?.trim();
+    const suffix = [author ? ` — ${author}` : '', duration ? ` (${duration})` : ''].join('');
+    const maxTitle = Math.max(10, 100 - suffix.length);
+    const rawTitle = (t.info.title || 'Unknown').trim();
+    const title = rawTitle.length > maxTitle ? `${rawTitle.slice(0, maxTitle - 1)}…` : rawTitle;
+    const name = `${title}${suffix}`.slice(0, 100);
+    const candidate = t.info.uri && t.info.uri.length <= 100
+      ? t.info.uri
+      : t.info.identifier && t.info.identifier.length <= 100
+        ? t.info.identifier
+        : rawTitle;
+    return { name, value: candidate.slice(0, 100) };
+  });
+}
+
+async function safeRespond(
+  interaction: AutocompleteInteraction,
+  choices: Array<{ name: string; value: string }>,
+  query?: string,
+  elapsedMs?: number
+): Promise<void> {
+  try {
+    await interaction.respond(choices);
+    if (query) {
+      console.log(`[Autocomplete] q="${query}" choices=${choices.length} ms=${elapsedMs ?? 0}`);
+    }
+  } catch (err: unknown) {
+    const code = (err as { code?: number } | null)?.code;
+    console.warn(`[Autocomplete] respond failed q="${query ?? ''}" code=${code ?? 'unknown'} ms=${elapsedMs ?? 0}`);
+  }
+}
+
+async function handlePlayAutocomplete(interaction: AutocompleteInteraction): Promise<void> {
+  const startedAt = Date.now();
+  const focused = interaction.options.getFocused().trim();
+  if (focused.length < 2) {
+    await safeRespond(interaction, []);
+    return;
+  }
+
+  if (/^https?:\/\//i.test(focused)) {
+    await safeRespond(interaction, [
+      { name: `Play URL: ${focused}`.slice(0, 100), value: focused.slice(0, 100) },
+    ], focused, Date.now() - startedAt);
+    return;
+  }
+
+  // Instant 0ms reply on in-memory cache hit
+  const cached = musicManager.getCachedAutocomplete(focused);
+  if (cached) {
+    await safeRespond(interaction, toAutocompleteChoices(cached), focused, Date.now() - startedAt);
+    return;
+  }
+
+  // Light per-user debounce so rapid typing doesn't spam Lavalink
+  const userId = interaction.user.id;
+  const seq = (autocompleteSeq.get(userId) ?? 0) + 1;
+  autocompleteSeq.set(userId, seq);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  if (autocompleteSeq.get(userId) !== seq) {
+    return;
+  }
+
+  const tracks = await musicManager.searchAutocomplete(focused, 2000);
+  if (autocompleteSeq.get(userId) !== seq) {
+    return;
+  }
+  await safeRespond(interaction, toAutocompleteChoices(tracks), focused, Date.now() - startedAt);
+}
 
 export function toQueueTrack(
   t: Track,
@@ -69,6 +160,25 @@ export async function applyGuildDefaultsOnJoin(guildId: string): Promise<{
   };
 }
 
+async function replyOrSend(
+  interaction: ChatInputCommandInteraction,
+  payload: InteractionEditReplyOptions
+): Promise<Message | null> {
+  try {
+    return await interaction.editReply(payload);
+  } catch (err: unknown) {
+    const code = (err as { code?: number } | null)?.code;
+    if (code === 10008 || code === 10062) {
+      const ch = interaction.channel;
+      if (ch && ch.isTextBased() && 'send' in ch) {
+        return await ch.send(payload as Parameters<typeof ch.send>[0]).catch(() => null);
+      }
+      return null;
+    }
+    throw err;
+  }
+}
+
 export async function enqueueTrackList(
   interaction: ChatInputCommandInteraction,
   tracks: QueueTrack[],
@@ -101,34 +211,36 @@ export async function enqueueTrackList(
     if (!queue.current) {
       const started = await musicManager.playTrack(guildId, track);
       if (!started) {
-        await interaction.editReply({ embeds: [errorEmbed('Failed to play that track.')] });
+        await replyOrSend(interaction, { embeds: [errorEmbed('Failed to play that track.')] });
         return;
       }
-      await interaction.editReply(nowPlayingResponsePayload(musicManager.getState(guildId)));
+      const stateAfter = musicManager.getState(guildId);
+      const sent = await replyOrSend(interaction, nowPlayingResponsePayload(stateAfter));
+      await registerAnnouncementMessage(guildId, sent, stateAfter);
       return;
     }
 
     if (options.playNext) {
       queue.addNext(track);
       musicManager.scheduleQueuePreload(guildId);
-      await interaction.editReply({ embeds: [trackAddedEmbed(track, 1)] });
+      await replyOrSend(interaction, { embeds: [trackAddedEmbed(track, 1)] });
       await musicManager.publishState(guildId);
       return;
     }
 
     if (!queue.add(track)) {
-      await interaction.editReply({ embeds: [errorEmbed(`Queue limit is ${queue.maxSize} tracks.`)] });
+      await replyOrSend(interaction, { embeds: [errorEmbed(`Queue limit is ${queue.maxSize} tracks.`)] });
       return;
     }
     musicManager.scheduleQueuePreload(guildId);
-    await interaction.editReply({ embeds: [trackAddedEmbed(track, queue.length)] });
+    await replyOrSend(interaction, { embeds: [trackAddedEmbed(track, queue.length)] });
     await musicManager.publishState(guildId);
     return;
   }
 
   const added = queue.addMany(filtered);
   if (added !== filtered.length) {
-    await interaction.editReply({ embeds: [errorEmbed(`Queue limit is ${queue.maxSize} tracks.`)] });
+    await replyOrSend(interaction, { embeds: [errorEmbed(`Queue limit is ${queue.maxSize} tracks.`)] });
     return;
   }
   if (!queue.current) {
@@ -136,14 +248,16 @@ export async function enqueueTrackList(
     if (first) {
       await musicManager.playTrack(guildId, first);
     }
-    await interaction.editReply({
-      content: `📋 Queued **${filtered.length}** tracks${options.label ? ` from **${options.label}**` : ''}`,
-      ...nowPlayingResponsePayload(musicManager.getState(guildId)),
+    const stateAfter = musicManager.getState(guildId);
+    const sent = await replyOrSend(interaction, {
+      content: `Queued **${filtered.length}** tracks${options.label ? ` from **${options.label}**` : ''}`,
+      ...nowPlayingResponsePayload(stateAfter),
     });
+    await registerAnnouncementMessage(guildId, sent, stateAfter);
   } else {
     musicManager.scheduleQueuePreload(guildId);
     await musicManager.publishState(guildId);
-    await interaction.editReply({
+    await replyOrSend(interaction, {
       embeds: [successEmbed(`Added **${filtered.length}** tracks${options.label ? ` from **${options.label}**` : ''} to the queue.`)],
     });
   }
@@ -162,11 +276,14 @@ async function handlePlayCommand(
   await interaction.deferReply();
   const query = interaction.options.getString('query', true);
   const guildId = interaction.guildId!;
+  if (interaction.channelId) {
+    setFallbackTextChannel(guildId, interaction.channelId);
+  }
 
   try {
     const result = await musicManager.search(query);
     if (!result || result.loadType === LoadType.EMPTY || result.loadType === LoadType.ERROR) {
-      await interaction.editReply({ embeds: [errorEmbed('No results found for that query.')] });
+      await replyOrSend(interaction, { embeds: [errorEmbed('No results found for that query.')] });
       return;
     }
 
@@ -190,7 +307,7 @@ async function handlePlayCommand(
   } catch (error) {
     console.error('[Play]', error);
     const msg = error instanceof Error ? error.message : 'Failed to play track.';
-    await interaction.editReply({ embeds: [errorEmbed(msg)] });
+    await replyOrSend(interaction, { embeds: [errorEmbed(msg)] }).catch(() => undefined);
   }
 }
 
@@ -202,12 +319,17 @@ export const play: BotCommand = {
       opt.setName('query')
         .setDescription('Search query or URL (YouTube, YT Music, SoundCloud)')
         .setRequired(true)
+        .setAutocomplete(true)
     )
     .addBooleanOption(opt =>
       opt.setName('playnext')
         .setDescription('Insert at #1 to play right after the current track')
         .setRequired(false)
     ),
+
+  async autocomplete(interaction: AutocompleteInteraction) {
+    await handlePlayAutocomplete(interaction);
+  },
 
   async execute(interaction: ChatInputCommandInteraction) {
     const playNextOption = interaction.options.getBoolean('playnext') ?? false;
@@ -223,7 +345,12 @@ export const playnext: BotCommand = {
       opt.setName('query')
         .setDescription('Search query or URL')
         .setRequired(true)
+        .setAutocomplete(true)
     ),
+
+  async autocomplete(interaction: AutocompleteInteraction) {
+    await handlePlayAutocomplete(interaction);
+  },
 
   async execute(interaction: ChatInputCommandInteraction) {
     await handlePlayCommand(interaction, true);

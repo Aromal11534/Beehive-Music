@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { NodeRouter, normalizeRegionHint, isYouTubeIpBlockError } = require('../src/music/NodeRouter');
+const { NodeRouter, normalizeRegionHint, isYouTubeIpBlockError, getOverrideCap } = require('../src/music/NodeRouter');
 
 function makeConfigs() {
   return [
@@ -179,4 +179,52 @@ test('selectNode prioritizes residential node for YouTube once a datacenter node
   router.setConnected('na-ovh', false);
   const na = router.getSnapshot().find((n) => n.name === 'na-ovh');
   assert.equal(na.score, 0);
+});
+
+test('guarded node override honors healthy pin and bypasses stressed/full nodes', () => {
+  const router = new NodeRouter(makeConfigs());
+  for (const name of ['au-ovh', 'in-oci', 'na-ovh', 'in-home']) {
+    router.setConnected(name, true);
+  }
+  assert.equal(getOverrideCap(15), 12);
+  assert.equal(getOverrideCap(40), 32);
+
+  // Pin India guild to na-ovh while healthy -> honors override
+  router.setGuildOverride('g-ov', 'na-ovh');
+  assert.equal(router.selectNode({ guildId: 'g-ov', regionHint: 'IN' }), 'na-ovh');
+
+  // Push na-ovh to CPU >= 75% -> bypasses override and routes dynamically to in-oci
+  router.states.get('na-ovh').metrics = {
+    node_id: 'na-ovh',
+    architecture: 'x86_64',
+    cpu_cores: 4,
+    cpu_percent: 78,
+    load_1m: 3.1,
+    ram_total_mb: 8000,
+    ram_avail_mb: 4000,
+    disk_total_gb: 60,
+    disk_avail_gb: 40,
+    uptime_s: 1000,
+    timestamp: Date.now() / 1000,
+  };
+  assert.equal(router.selectNode({ guildId: 'g-ov', regionHint: 'IN' }), 'in-oci');
+
+  // Cool CPU back down, push active players to 80% cap (16/20) -> still bypassed
+  router.states.get('na-ovh').metrics.cpu_percent = 20;
+  router.states.get('na-ovh').stats.playingPlayers = 16;
+  assert.equal(router.selectNode({ guildId: 'g-ov', regionHint: 'IN' }), 'in-oci');
+
+  // Low RAM (< 1024 MB) -> bypassed
+  router.states.get('na-ovh').stats.playingPlayers = 0;
+  router.states.get('na-ovh').metrics.ram_avail_mb = 900;
+  assert.equal(router.selectNode({ guildId: 'g-ov', regionHint: 'IN' }), 'in-oci');
+
+  // Frame degradation (> 5% with >= 50 frames) -> bypassed
+  router.states.get('na-ovh').metrics.ram_avail_mb = 4000;
+  router.states.get('na-ovh').stats = { players: 1, playingPlayers: 1, frameSent: 100, frameDeficit: 10, frameNulled: 0 };
+  assert.equal(router.selectNode({ guildId: 'g-ov', regionHint: 'IN' }), 'in-oci');
+
+  // Clear override -> standard dynamic routing
+  router.setGuildOverride('g-ov', null);
+  assert.equal(router.getGuildOverride('g-ov'), undefined);
 });

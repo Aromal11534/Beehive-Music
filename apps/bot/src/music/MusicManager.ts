@@ -137,6 +137,8 @@ export class MusicManager {
   private connectPromise: Promise<void> | null = null;
   private nodeReconnectTimers = new Map<string, NodeJS.Timeout>();
   private guildRegionHints = new Map<string, string>();
+  private autocompleteCache = new Map<string, { expiresAt: number; tracks: Track[] }>();
+  private autocompleteInFlight = new Map<string, Promise<Track[]>>();
   private playbackAttempts = new Map<string, PlaybackAttempt>();
   private consecutivePlaybackFailures = new Map<string, number>();
   private playbackGenerations = new Map<string, number>();
@@ -215,6 +217,16 @@ export class MusicManager {
       if (hint && hint.trim()) {
         this.guildRegionHints.set(guildId, hint.trim());
       }
+    } catch {
+      // Non-fatal Redis lookup
+    }
+  }
+
+  private async refreshGuildNodeOverride(guildId: string): Promise<void> {
+    try {
+      const raw = await this.redis.get(`beehive:guild:${guildId}:node_override`);
+      const trimmed = raw?.trim() || null;
+      this.nodeRouter.setGuildOverride(guildId, trimmed);
     } catch {
       // Non-fatal Redis lookup
     }
@@ -945,6 +957,25 @@ export class MusicManager {
       });
       const order = new Map(ranked.map((r, i) => [r.name, i]));
       connectedNodes.sort((a, b) => (order.get(a.name) ?? 999) - (order.get(b.name) ?? 999));
+
+      const overrideName = this.nodeRouter.getGuildOverride(player.guildId);
+      if (overrideName && !excludedNodes.has(overrideName)) {
+        const overrideNode = connectedNodes.find((n) => n.name === overrideName);
+        const overrideState = this.nodeRouter.getNodeState?.(overrideName);
+        if (overrideNode && overrideState) {
+          const check = this.nodeRouter.checkOverrideEligibility(overrideState, {
+            isYouTube: true,
+            excludeNodes: excludedNodes,
+            currentNodeName: player.node.name,
+          });
+          if (check.allowed) {
+            return [overrideNode, ...connectedNodes.filter((n) => n.name !== overrideName)];
+          }
+          console.warn(
+            `[NodeRouter] Playback override ${overrideName} bypassed for guild ${player.guildId} (${check.reason})`
+          );
+        }
+      }
     }
     const currentNode = connectedNodes.find((node) => node.name === player.node.name);
 
@@ -1654,6 +1685,7 @@ export class MusicManager {
     await this.connectLavalink();
 
     await this.refreshGuildRegionHint(guildId);
+    await this.refreshGuildNodeOverride(guildId);
     const chosenName = this.nodeRouter.selectNode({
       guildId,
       regionHint: this.getGuildRegionHint(guildId),
@@ -1840,6 +1872,111 @@ export class MusicManager {
       .map((entry) => entry.track);
   }
 
+  public getCachedAutocomplete(query: string): Track[] | null {
+    const key = query.trim().toLowerCase();
+    if (!key) return null;
+    const hit = this.autocompleteCache.get(key);
+    if (!hit) return null;
+    if (hit.expiresAt <= Date.now()) {
+      this.autocompleteCache.delete(key);
+      return null;
+    }
+    // Refresh insertion order for simple LRU eviction
+    this.autocompleteCache.delete(key);
+    this.autocompleteCache.set(key, hit);
+    return hit.tracks;
+  }
+
+  private setCachedAutocomplete(query: string, tracks: Track[]): void {
+    const key = query.trim().toLowerCase();
+    if (!key || tracks.length === 0) return;
+    const MAX_ENTRIES = 500;
+    const TTL_MS = 120_000;
+    if (this.autocompleteCache.size >= MAX_ENTRIES) {
+      const oldestKey = this.autocompleteCache.keys().next().value;
+      if (oldestKey !== undefined) this.autocompleteCache.delete(oldestKey);
+    }
+    this.autocompleteCache.set(key, { expiresAt: Date.now() + TTL_MS, tracks });
+  }
+
+  async searchAutocomplete(query: string, timeoutMs: number = 1800): Promise<Track[]> {
+    const trimmed = query.trim();
+    if (trimmed.length < 2 || isUnsafeLocalIdentifier(trimmed) || isSafeExternalUrl(trimmed)) {
+      return [];
+    }
+
+    const cached = this.getCachedAutocomplete(trimmed);
+    if (cached) return cached;
+
+    const key = trimmed.toLowerCase();
+    const existing = this.autocompleteInFlight.get(key);
+    if (existing) return existing;
+
+    const lookup = (async (): Promise<Track[]> => {
+      await this.connectLavalink();
+      const connected = this.getConnectedNodes();
+      if (connected.length === 0) return [];
+
+      // Prefer lowest-RTT datacenter node first for snappy <3s Discord autocomplete.
+      const ordered = [...connected].sort((a, b) => {
+        const aRes = this.audioRelay.isResidentialNode(a.name) ? 1 : 0;
+        const bRes = this.audioRelay.isResidentialNode(b.name) ? 1 : 0;
+        if (aRes !== bRes) return aRes - bRes;
+        const aRtt = this.nodeRouter.getNodeState?.(a.name)?.agentRttMs ?? 9999;
+        const bRtt = this.nodeRouter.getNodeState?.(b.name)?.agentRttMs ?? 9999;
+        return aRtt - bRtt;
+      });
+
+      const resolveOne = async (prefix: string, node: Node): Promise<Track[]> => {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const timeoutPromise = new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), timeoutMs);
+          });
+          const res = await Promise.race([
+            node.rest.resolve(`${prefix}:${trimmed}`),
+            timeoutPromise,
+          ]);
+          return this.extractSearchTracks(res);
+        } catch (err) {
+          console.warn(`[Autocomplete] ${prefix} failed on ${node.name}:`, err instanceof Error ? err.message : err);
+          return [];
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+
+      const start = Date.now();
+      let tracks = await resolveOne('ytmsearch', ordered[0]);
+      if (tracks.length === 0 && Date.now() - start < timeoutMs - 250) {
+        tracks = await resolveOne('ytsearch', ordered[0]);
+      }
+      if (tracks.length === 0 && ordered[1] && Date.now() - start < timeoutMs - 250) {
+        tracks = await resolveOne('ytmsearch', ordered[1]);
+      }
+
+      const seen = new Set<string>();
+      const unique: Track[] = [];
+      for (const track of tracks) {
+        const id = track.info.identifier || track.info.uri || track.info.title;
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        unique.push(track);
+        if (unique.length >= 10) break;
+      }
+
+      if (unique.length > 0) {
+        this.setCachedAutocomplete(trimmed, unique);
+      }
+      return unique;
+    })().finally(() => {
+      this.autocompleteInFlight.delete(key);
+    });
+
+    this.autocompleteInFlight.set(key, lookup);
+    return lookup;
+  }
+
   async search(query: string, source: string = 'ytmsearch'): Promise<LavalinkResponse | undefined> {
     await this.connectLavalink();
 
@@ -2002,6 +2139,7 @@ export class MusicManager {
       this.setBufferingProgress(guildId, null);
     }
 
+    await this.refreshGuildNodeOverride(guildId);
     const started = await this.startTrackOnAvailableNode(
       guildId,
       player,
@@ -2203,13 +2341,14 @@ export class MusicManager {
       const player = this.shoukaku.players.get(guildId);
       if (!player) return false;
       const wasPaused = player.paused;
-      await player.setGlobalVolume(volume);
+      const clampedVolume = Math.max(0, Math.min(100, Math.round(volume)));
+      await player.setGlobalVolume(clampedVolume);
       // Shoukaku's update({ volume }) clears player.paused unless noReplace=true; preserve pause state.
       if (wasPaused) {
         player.paused = true;
       }
       const queue = this.getQueue(guildId);
-      queue.volume = volume;
+      queue.volume = clampedVolume;
       await this.publishState(guildId);
       return true;
     });
@@ -2278,6 +2417,17 @@ export class MusicManager {
       autoplay: queue.autoplay,
       activeFilter: queue.activeFilter,
       queue: queue.tracks,
+      activeNode: (() => {
+        const nodeName = player?.node?.name ?? this.nodeRouter.getAssignedNode(guildId);
+        if (!nodeName) return null;
+        const st = this.nodeRouter.getNodeState(nodeName);
+        if (!st) return { name: nodeName, location: nodeName, dataCenter: nodeName };
+        return {
+          name: nodeName,
+          location: st.metrics?.location || st.config.location,
+          dataCenter: st.metrics?.data_center || st.config.dataCenter,
+        };
+      })(),
     };
   }
 

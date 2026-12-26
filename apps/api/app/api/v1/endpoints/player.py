@@ -114,8 +114,8 @@ def _validated_web_command(payload: object) -> dict:
         return result({"action": action})
     if action == "volume":
         value = payload.get("value")
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 200:
-            raise ValueError("Volume must be between 0 and 200")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+            raise ValueError("Volume must be between 0 and 100")
         return result({"action": action, "value": float(value)})
     if action == "seek":
         value = payload.get("value")

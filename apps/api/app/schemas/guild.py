@@ -48,7 +48,7 @@ class ServerSettingsUpdate(BaseModel):
     default_voice_channel_id: str | None = None
     dj_role_id: str | None = None
     autoplay_enabled: bool | None = None
-    default_volume: int | None = Field(None, ge=0, le=200)
+    default_volume: int | None = Field(None, ge=0, le=100)
     loop_mode: str | None = Field(None, pattern=r"^(off|track|queue)$")
     max_queue_size: int | None = Field(None, ge=1, le=500)
     max_song_duration: int | None = Field(None, ge=1)

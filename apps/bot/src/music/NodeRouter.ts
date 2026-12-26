@@ -86,6 +86,25 @@ export interface SelectNodeOptions {
   isYouTube?: boolean;
   excludeNodes?: Set<string>;
   preferSticky?: boolean;
+  preferOverride?: boolean;
+}
+
+export interface OverrideEligibility {
+  allowed: boolean;
+  reason?: string;
+  overrideCap: number;
+}
+
+export const OVERRIDE_GUARDRAILS = {
+  maxCpuPercent: 75,
+  minRamAvailMb: 1024,
+  minDiskAvailGb: 2.0,
+  maxFrameDeficitRatio: 0.05,
+  maxCapacityRatio: 0.8,
+} as const;
+
+export function getOverrideCap(maxPlayers: number): number {
+  return Math.max(1, Math.floor(maxPlayers * OVERRIDE_GUARDRAILS.maxCapacityRatio));
 }
 
 export interface ClusterSnapshotNode {
@@ -235,6 +254,7 @@ export function isYouTubeIpBlockError(message: string, cause = ''): boolean {
 export class NodeRouter {
   private readonly states = new Map<string, NodeRuntimeState>();
   private readonly guildAssignments = new Map<string, string>();
+  private readonly guildOverrides = new Map<string, string>();
   private readonly agentToken: string;
   private pollTimer: NodeJS.Timeout | null = null;
   private publishCallback: ((snapshot: ClusterSnapshotNode[], assignments: Record<string, string>) => Promise<void>) | null = null;
@@ -376,6 +396,70 @@ export class NodeRouter {
     this.guildAssignments.delete(guildId);
   }
 
+  public getNodeState(nodeName: string): NodeRuntimeState | undefined {
+    return this.states.get(nodeName);
+  }
+
+  public setGuildOverride(guildId: string, nodeName: string | null): void {
+    if (!nodeName || !this.states.has(nodeName)) {
+      this.guildOverrides.delete(guildId);
+      return;
+    }
+    this.guildOverrides.set(guildId, nodeName);
+  }
+
+  public getGuildOverride(guildId: string): string | undefined {
+    return this.guildOverrides.get(guildId);
+  }
+
+  public checkOverrideEligibility(
+    state: NodeRuntimeState,
+    options: { isYouTube?: boolean; excludeNodes?: Set<string>; currentNodeName?: string | null; now?: number } = {}
+  ): OverrideEligibility {
+    const now = options.now ?? Date.now();
+    const { config } = state;
+    const overrideCap = getOverrideCap(config.maxPlayers);
+    const relayActive = this.hasOnlineResidentialRelay();
+
+    if (options.excludeNodes?.has(config.name)) {
+      return { allowed: false, reason: 'excluded', overrideCap };
+    }
+    if (!state.connected) {
+      return { allowed: false, reason: 'offline', overrideCap };
+    }
+    if (options.isYouTube && !relayActive && state.ytBlockedUntil > now) {
+      return { allowed: false, reason: 'youtube_blocked', overrideCap };
+    }
+
+    const cpuPct = state.metrics
+      ? state.metrics.cpu_percent
+      : ((state.stats.systemLoad ?? state.stats.lavalinkLoad ?? 0) * 100);
+    if (cpuPct >= OVERRIDE_GUARDRAILS.maxCpuPercent) {
+      return { allowed: false, reason: 'cpu_high', overrideCap };
+    }
+    if (state.metrics && state.metrics.ram_total_mb > 0 && state.metrics.ram_avail_mb < OVERRIDE_GUARDRAILS.minRamAvailMb) {
+      return { allowed: false, reason: 'low_ram', overrideCap };
+    }
+    if (state.metrics && state.metrics.disk_total_gb > 0 && state.metrics.disk_avail_gb < OVERRIDE_GUARDRAILS.minDiskAvailGb) {
+      return { allowed: false, reason: 'low_disk', overrideCap };
+    }
+
+    const sent = state.stats.frameSent ?? 0;
+    const bad = (state.stats.frameDeficit ?? 0) + (state.stats.frameNulled ?? 0);
+    const deficitRatio = sent > 0 ? bad / sent : 0;
+    if (sent >= 50 && deficitRatio > OVERRIDE_GUARDRAILS.maxFrameDeficitRatio) {
+      return { allowed: false, reason: 'frames_degraded', overrideCap };
+    }
+
+    const selfCount = options.currentNodeName === config.name ? 1 : 0;
+    const effectivePlayers = Math.max(0, state.stats.playingPlayers - selfCount);
+    if (effectivePlayers >= overrideCap) {
+      return { allowed: false, reason: 'override_cap_reached', overrideCap };
+    }
+
+    return { allowed: true, overrideCap };
+  }
+
   public scoreNode(
     state: NodeRuntimeState,
     options: { regionHint?: string | null; isYouTube?: boolean; excludeNodes?: Set<string>; now?: number } = {}
@@ -483,10 +567,36 @@ export class NodeRouter {
 
   public selectNode(options: SelectNodeOptions): string | null {
     const now = Date.now();
+    // Manual override (guarded so an intentional pin never overloads a stressed node)
+    let bypassedOverrideName: string | null = null;
+    if (options.preferOverride !== false) {
+      const overrideName = this.guildOverrides.get(options.guildId);
+      if (overrideName && !options.excludeNodes?.has(overrideName)) {
+        const target = this.states.get(overrideName);
+        if (target) {
+          const currentName = this.guildAssignments.get(options.guildId) ?? null;
+          const check = this.checkOverrideEligibility(target, {
+            isYouTube: options.isYouTube,
+            excludeNodes: options.excludeNodes,
+            currentNodeName: currentName,
+            now,
+          });
+          if (check.allowed) {
+            this.guildAssignments.set(options.guildId, overrideName);
+            return overrideName;
+          }
+          bypassedOverrideName = overrideName;
+          console.warn(
+            `[NodeRouter] Override ${overrideName} for guild ${options.guildId} bypassed (${check.reason}); using dynamic routing`
+          );
+        }
+      }
+    }
+
     // Sticky session: keep guild pinned to its current healthy node
     if (options.preferSticky !== false) {
       const currentName = this.guildAssignments.get(options.guildId);
-      if (currentName && !options.excludeNodes?.has(currentName)) {
+      if (currentName && currentName !== bypassedOverrideName && !options.excludeNodes?.has(currentName)) {
         const current = this.states.get(currentName);
         if (current) {
           const check = this.scoreNode(current, {
@@ -502,10 +612,14 @@ export class NodeRouter {
       }
     }
 
+    const effectiveExcludes = bypassedOverrideName
+      ? new Set([...(options.excludeNodes ?? []), bypassedOverrideName])
+      : options.excludeNodes;
+
     const ranked = this.rankNodes({
       regionHint: options.regionHint,
       isYouTube: options.isYouTube,
-      excludeNodes: options.excludeNodes,
+      excludeNodes: effectiveExcludes,
       now,
     });
 
@@ -515,8 +629,16 @@ export class NodeRouter {
       return eligible.name;
     }
 
-    // Graceful fallback: any connected non-excluded node
-    const fallback = ranked.find((r) => {
+    // Graceful fallback: any connected non-excluded node (including bypassed override only if nothing else exists)
+    const fallbackRanked = bypassedOverrideName
+      ? this.rankNodes({
+          regionHint: options.regionHint,
+          isYouTube: options.isYouTube,
+          excludeNodes: options.excludeNodes,
+          now,
+        })
+      : ranked;
+    const fallback = fallbackRanked.find((r) => {
       const st = this.states.get(r.name);
       return Boolean(st?.connected && !options.excludeNodes?.has(r.name));
     });

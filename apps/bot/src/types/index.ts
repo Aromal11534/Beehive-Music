@@ -2,11 +2,18 @@
  * TypeScript interfaces and types for the bot
  */
 
-import { ChatInputCommandInteraction, SlashCommandBuilder, SlashCommandOptionsOnlyBuilder, SlashCommandSubcommandsOnlyBuilder } from 'discord.js';
+import {
+  AutocompleteInteraction,
+  ChatInputCommandInteraction,
+  SlashCommandBuilder,
+  SlashCommandOptionsOnlyBuilder,
+  SlashCommandSubcommandsOnlyBuilder,
+} from 'discord.js';
 
 export interface BotCommand {
   data: SlashCommandBuilder | SlashCommandOptionsOnlyBuilder | SlashCommandSubcommandsOnlyBuilder;
   execute: (interaction: ChatInputCommandInteraction) => Promise<void>;
+  autocomplete?: (interaction: AutocompleteInteraction) => Promise<void>;
 }
 
 export interface QueueTrack {
@@ -43,4 +50,9 @@ export interface GuildPlayerState {
   autoplay: boolean;
   activeFilter: FilterPreset;
   queue: QueueTrack[];
+  activeNode?: {
+    name: string;
+    location: string;
+    dataCenter: string;
+  } | null;
 }

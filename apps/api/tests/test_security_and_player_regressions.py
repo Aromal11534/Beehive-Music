@@ -83,8 +83,8 @@ def test_player_command_requires_uuid_and_rejects_leave():
         _validated_web_command({"action": "pause"})
     with pytest.raises(ValueError, match="Unsupported"):
         _validated_web_command({"action": "leave", "request_id": request_id})
-    with pytest.raises(ValueError, match="between 0 and 200"):
-        _validated_web_command({"action": "volume", "value": 201, "request_id": request_id})
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        _validated_web_command({"action": "volume", "value": 101, "request_id": request_id})
 
     assert _valid_request_id({"request_id": request_id}) == request_id
     assert _valid_request_id({"request_id": "not-a-uuid"}) is None

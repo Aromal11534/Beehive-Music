@@ -44,7 +44,7 @@ export const serverPlayer: BotCommand = {
     )
     .addSubcommand(sub =>
       sub.setName('defaults').setDescription('Update server playback defaults')
-        .addIntegerOption(opt => opt.setName('volume').setDescription('Default volume (0-200)').setMinValue(0).setMaxValue(200))
+        .addIntegerOption(opt => opt.setName('volume').setDescription('Default volume (0-100)').setMinValue(0).setMaxValue(100))
         .addStringOption(opt =>
           opt.setName('loop').setDescription('Default loop mode')
             .addChoices({ name: 'Off', value: 'off' }, { name: 'Track', value: 'track' }, { name: 'Queue', value: 'queue' })

@@ -9,7 +9,7 @@ const {
   resolveServerPlaylistRole,
   PLAYBACK_MOD_PERMISSION_MESSAGE,
 } = require('../src/utils/voiceGuard');
-const { playbackControlRows } = require('../src/utils/embeds');
+const { playbackControlRows, nowPlayingEmbed } = require('../src/utils/embeds');
 const {
   formatTrackActivityLabel,
   formatGlobalPresenceText,
@@ -111,6 +111,37 @@ test('playbackControlRows renders Pause/Resume toggle and QueueManager removes d
     currentTrack: { title: 'Track', author: 'Artist', url: 'https://example.com', identifier: '1', duration: 1000, source: 'youtube', requestedBy: 'User' },
   });
   assert.equal(pausedRows[0].components[1].data.label, 'Resume');
+
+  const sampleQueue = Array.from({ length: 7 }, (_, i) => ({
+    title: `Song ${i + 1}`,
+    author: `Artist ${i + 1}`,
+    url: `https://www.youtube.com/watch?v=id00000000${i}`,
+    identifier: `id00000000${i}`,
+    source: 'youtube',
+    duration: 180000,
+    requestedBy: 'User',
+  }));
+  const embed = nowPlayingEmbed(
+    {
+      title: 'Main Song',
+      author: 'Main Artist',
+      url: 'https://www.youtube.com/watch?v=abc12345678',
+      identifier: 'abc12345678',
+      artworkUrl: 'https://img.youtube.com/vi/abc12345678/mqdefault.jpg',
+      source: 'youtube',
+      duration: 240000,
+      requestedBy: 'Aromal',
+    },
+    60000,
+    { isPaused: false, loopMode: 'off', volume: 80, queue: sampleQueue }
+  ).toJSON();
+  assert.equal(embed.image.url, 'https://img.youtube.com/vi/abc12345678/hqdefault.jpg');
+  const upNextField = embed.fields.find((f) => f.name === 'Up Next');
+  assert.ok(upNextField);
+  assert.ok(upNextField.value.includes('Song 1'));
+  assert.ok(upNextField.value.includes('Song 5'));
+  assert.equal(upNextField.value.includes('Song 6'), false);
+  assert.ok(upNextField.value.includes('+2 more in queue'));
 
   const queue = new QueueManager();
   queue.addMany([
