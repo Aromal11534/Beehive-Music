@@ -134,6 +134,12 @@ export class MusicManager {
   private nodes: NodeOption[];
   private pendingNodeForJoin: string | null = null;
   private trackStartRequestedAt = new Map<string, number>();
+  private sessionOwners = new Map<string, string>();
+  private emptyChannelStandby = new Map<
+    string,
+    { trackStartedAt: number; trackStartPositionMs: number; timer: NodeJS.Timeout | null }
+  >();
+  private pendingResumeSeekMs = new Map<string, number>();
   private connectPromise: Promise<void> | null = null;
   private nodeReconnectTimers = new Map<string, NodeJS.Timeout>();
   private guildRegionHints = new Map<string, string>();
@@ -946,9 +952,24 @@ export class MusicManager {
     return updated;
   }
 
+  private getPreferred24x7NodeName(guildId: string): string | null {
+    const queue = this.queues.get(guildId);
+    if (!queue || queue.loopMode !== 'queue') return null;
+    const connected = this.getConnectedNodes();
+    const dedicated = connected.find((n) => n.name === 'au-ovh');
+    return dedicated ? dedicated.name : null;
+  }
+
   private getPlaybackNodes(player: Player, excludedNodes: Set<string> = new Set()): Node[] {
     const connectedNodes = this.getConnectedNodes()
       .filter((node) => !excludedNodes.has(node.name));
+    const dedicated24x7 = this.getPreferred24x7NodeName(player.guildId);
+    if (dedicated24x7 && !excludedNodes.has(dedicated24x7)) {
+      const dedicatedNode = connectedNodes.find((n) => n.name === dedicated24x7);
+      if (dedicatedNode) {
+        return [dedicatedNode, ...connectedNodes.filter((n) => n.name !== dedicated24x7)];
+      }
+    }
     if (this.nodes.length > 1) {
       const ranked = this.nodeRouter.rankNodes({
         regionHint: this.getGuildRegionHint(player.guildId),
@@ -1357,6 +1378,9 @@ export class MusicManager {
     const trackLabel = typeof data.track === 'string' ? 'encoded' : (data.track?.info?.title || 'unknown');
     console.log(`[Player] Track end in guild ${guildId}: reason=${data.reason}, track="${trackLabel}"`);
     if (data.reason === 'replaced') return;
+    if (this.emptyChannelStandby.has(guildId)) {
+      return;
+    }
 
     const queue = this.getQueue(guildId);
     const attempt = this.eventAttempt(guildId, data.track);
@@ -1366,6 +1390,15 @@ export class MusicManager {
     }
 
     if (data.reason === 'loadFailed' || data.reason === 'cleanup') {
+      if (
+        data.reason === 'cleanup' &&
+        queue.current &&
+        !player.paused &&
+        this.getHumanListenerCount(guildId) === 0
+      ) {
+        this.enterEmptyChannelStandby(guildId, player, attempt);
+        return;
+      }
       if (attempt.stream) {
         this.failStream(guildId, player, attempt, attempt.stream);
       } else {
@@ -1406,8 +1439,10 @@ export class MusicManager {
         await this.playTrackLocked(guildId, autoTrack, generation);
         return;
       }
+      this.sessionOwners.delete(guildId);
       await this.publishState(guildId);
     } else {
+      this.sessionOwners.delete(guildId);
       await this.publishState(guildId);
     }
   }
@@ -1593,12 +1628,232 @@ export class MusicManager {
     return undefined;
   }
 
+  private isAdminDiscordUser(userId: string, explicitAdmin = false): boolean {
+    return explicitAdmin || config.adminDiscordIds.includes(userId);
+  }
+
+  private isGuildVoiceConnected(guildId: string): boolean {
+    const conn = this.shoukaku?.connections?.get(guildId);
+    return Boolean(conn && conn.state !== Constants.State.DISCONNECTED && conn.channelId);
+  }
+
+  is24x7RemoteControlAllowed(guildId: string): boolean {
+    const queue = this.queues.get(guildId);
+    if (!queue || queue.loopMode !== 'queue') return false;
+    return this.isGuildVoiceConnected(guildId);
+  }
+
+  private isGuildSessionActive(guildId: string): boolean {
+    const queue = this.queues.get(guildId);
+    const connected = this.isGuildVoiceConnected(guildId);
+    const hasPlayerTrack = Boolean(this.shoukaku?.players?.get(guildId)?.track);
+    return Boolean(queue?.current || hasPlayerTrack || (connected && (queue?.tracks.length ?? 0) > 0) || connected);
+  }
+
+  claimSessionOwner(guildId: string, userId: string | null | undefined): void {
+    if (!userId) return;
+    if (!this.sessionOwners.has(guildId)) {
+      this.sessionOwners.set(guildId, userId);
+    }
+  }
+
+  getActiveSessionConflictError(
+    targetGuildId: string,
+    userId: string | null | undefined,
+    isAdmin = false
+  ): string | null {
+    if (!userId || this.isAdminDiscordUser(userId, isAdmin)) return null;
+
+    const candidateGuildIds = new Set<string>([
+      ...this.sessionOwners.keys(),
+      ...this.queues.keys(),
+      ...(this.shoukaku?.connections?.keys() ?? []),
+    ]);
+
+    for (const guildId of candidateGuildIds) {
+      if (guildId === targetGuildId) continue;
+
+      const ownerId =
+        this.sessionOwners.get(guildId) ??
+        this.queues.get(guildId)?.current?.requestedById ??
+        null;
+      if (ownerId !== userId) continue;
+
+      if (!this.isGuildSessionActive(guildId)) {
+        this.sessionOwners.delete(guildId);
+        continue;
+      }
+
+      const guildName = this.client?.guilds?.cache?.get(guildId)?.name || 'another server';
+      return `You already have an active music session in ${guildName}. Stop it before starting playback in another server.`;
+    }
+    return null;
+  }
+
+  private getHumanListenerCount(guildId: string): number {
+    const guild = this.client?.guilds?.cache?.get(guildId);
+    if (!guild) return -1;
+    const conn = this.shoukaku?.connections?.get(guildId);
+    const channelId = conn?.channelId ?? this.getDiscordBotVoiceChannelId(guild);
+    if (!channelId) return -1;
+    const channel = guild.channels?.cache?.get(channelId);
+    if (!channel || !('members' in channel) || !channel.members) return -1;
+    const members = channel.members as Iterable<unknown> & { values?: () => Iterable<{ user?: { bot?: boolean } }> };
+    if (typeof members.values !== 'function') return -1;
+    let humans = 0;
+    for (const member of members.values()) {
+      if (!member.user?.bot) humans++;
+    }
+    return humans;
+  }
+
+  private getStandbyPositionMs(guildId: string): number | null {
+    const standby = this.emptyChannelStandby.get(guildId);
+    if (!standby) return null;
+    const queue = this.queues.get(guildId);
+    const duration = queue?.current?.duration ?? 0;
+    const elapsed = standby.trackStartPositionMs + Math.max(0, Date.now() - standby.trackStartedAt);
+    return duration > 0 ? Math.min(elapsed, duration) : elapsed;
+  }
+
+  private clearEmptyChannelStandby(guildId: string): void {
+    const standby = this.emptyChannelStandby.get(guildId);
+    if (standby?.timer) {
+      clearInterval(standby.timer);
+    }
+    this.emptyChannelStandby.delete(guildId);
+    this.pendingResumeSeekMs.delete(guildId);
+  }
+
+  handleVoiceChannelBecameEmpty(guildId: string): void {
+    if (this.emptyChannelStandby.has(guildId)) return;
+    if (this.getHumanListenerCount(guildId) !== 0) return;
+
+    const queue = this.queues.get(guildId);
+    const player = this.shoukaku?.players?.get(guildId);
+    if (!queue?.current || !player || player.paused) return;
+
+    const attempt = this.playbackAttempts.get(guildId);
+    this.enterEmptyChannelStandby(guildId, player, attempt ?? undefined);
+  }
+
+  private enterEmptyChannelStandby(guildId: string, player: Player, attempt?: PlaybackAttempt): void {
+    this.clearEmptyChannelStandby(guildId);
+    if (attempt) {
+      this.releaseStreamResources(attempt.stream);
+      attempt.settle(true);
+      if (this.playbackAttempts.get(guildId) === attempt) {
+        this.playbackAttempts.delete(guildId);
+      }
+    } else {
+      const existing = this.playbackAttempts.get(guildId);
+      if (existing) {
+        this.releaseStreamResources(existing.stream);
+        existing.settle(true);
+        this.playbackAttempts.delete(guildId);
+      }
+    }
+    this.consecutivePlaybackFailures.set(guildId, 0);
+
+    const queue = this.getQueue(guildId);
+    const startPos = Math.max(0, player.position || 0);
+    const timer = setInterval(() => {
+      void this.tickEmptyChannelStandby(guildId);
+    }, 5000);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    this.emptyChannelStandby.set(guildId, {
+      trackStartedAt: Date.now(),
+      trackStartPositionMs: startPos,
+      timer,
+    });
+    console.log(
+      `[24x7] Voice channel empty in guild ${guildId}; keeping live clock active on "${queue.current?.title ?? 'track'}" at ${Math.round(startPos / 1000)}s`
+    );
+    void this.publishState(guildId);
+  }
+
+  private async tickEmptyChannelStandby(guildId: string): Promise<void> {
+    const standby = this.emptyChannelStandby.get(guildId);
+    if (!standby) return;
+
+    // If a listener returned before the event hook triggered, resume live audio.
+    if (this.getHumanListenerCount(guildId) > 0) {
+      await this.resumeFromEmptyChannelStandby(guildId);
+      return;
+    }
+
+    const queue = this.getQueue(guildId);
+    if (!queue.current) {
+      this.clearEmptyChannelStandby(guildId);
+      return;
+    }
+
+    const duration = queue.current.duration || 0;
+    const elapsed = standby.trackStartPositionMs + Math.max(0, Date.now() - standby.trackStartedAt);
+    if (duration > 0 && elapsed >= duration) {
+      const nextTrack = queue.next();
+      if (!nextTrack) {
+        this.clearEmptyChannelStandby(guildId);
+        this.sessionOwners.delete(guildId);
+        await this.publishState(guildId);
+        return;
+      }
+      standby.trackStartedAt = Date.now();
+      standby.trackStartPositionMs = 0;
+      console.log(`[24x7] Virtual clock advanced guild ${guildId} to "${nextTrack.title}"`);
+    }
+
+    await this.publishState(guildId);
+  }
+
+  async resumeFromEmptyChannelStandby(guildId: string): Promise<boolean> {
+    if (!this.emptyChannelStandby.has(guildId)) return false;
+    return this.runGuildOperation(guildId, async () => {
+      const standby = this.emptyChannelStandby.get(guildId);
+      if (!standby) return false;
+
+      const queue = this.getQueue(guildId);
+      let track = queue.current;
+      let offsetMs = this.getStandbyPositionMs(guildId) ?? 0;
+
+      if (track && track.duration > 0 && offsetMs >= track.duration - 5000) {
+        track = queue.next();
+        offsetMs = 0;
+      }
+
+      this.clearEmptyChannelStandby(guildId);
+      if (!track) {
+        this.sessionOwners.delete(guildId);
+        await this.publishState(guildId);
+        return false;
+      }
+
+      const player = this.shoukaku.players.get(guildId);
+      if (!player) {
+        await this.publishState(guildId);
+        return false;
+      }
+
+      if (offsetMs > 3000) {
+        this.pendingResumeSeekMs.set(guildId, offsetMs);
+      }
+      console.log(
+        `[24x7] Listener joined guild ${guildId}; resuming "${track.title}" live at ${Math.round(offsetMs / 1000)}s`
+      );
+      const generation = this.nextPlaybackGeneration(guildId);
+      return this.playTrackLocked(guildId, track, generation);
+    });
+  }
+
   private async destroyVoicePlayer(guildId: string): Promise<void> {
     this.leavingVoiceGuilds.add(guildId);
     try {
+      this.clearEmptyChannelStandby(guildId);
       await this.shoukaku.leaveVoiceChannel(guildId).catch(() => undefined);
       this.shoukaku.connections.delete(guildId);
       this.shoukaku.players.delete(guildId);
+      this.sessionOwners.delete(guildId);
     } finally {
       this.leavingVoiceGuilds.delete(guildId);
     }
@@ -1686,7 +1941,8 @@ export class MusicManager {
 
     await this.refreshGuildRegionHint(guildId);
     await this.refreshGuildNodeOverride(guildId);
-    const chosenName = this.nodeRouter.selectNode({
+    const dedicated24x7 = this.getPreferred24x7NodeName(guildId);
+    const chosenName = dedicated24x7 ?? this.nodeRouter.selectNode({
       guildId,
       regionHint: this.getGuildRegionHint(guildId),
       isYouTube: true,
@@ -1729,6 +1985,15 @@ export class MusicManager {
       if (!attempt) return;
 
       await this.confirmStream(guildId, attempt);
+      const seekMs = this.pendingResumeSeekMs.get(guildId);
+      if (seekMs && seekMs > 0) {
+        this.pendingResumeSeekMs.delete(guildId);
+        this.seekGuards.set(guildId, { targetMs: seekMs, expiresAt: Date.now() + 1800 });
+        player.position = seekMs;
+        void player.seekTo(seekMs).catch((err) => {
+          console.warn(`[24x7] Failed to seek to ${seekMs}ms on resume in guild ${guildId}:`, err);
+        });
+      }
       await this.publishState(guildId);
     });
 
@@ -2078,17 +2343,51 @@ export class MusicManager {
     });
   }
 
-  private async playTrackLocked(
-    guildId: string,
-    track: QueueTrack,
-    generation: number
-  ): Promise<boolean> {
+  private resetStandbyToTrack(guildId: string, track: QueueTrack): void {
+    const standby = this.emptyChannelStandby.get(guildId);
+    if (!standby) return;
     const queue = this.getQueue(guildId);
     if (queue.current && queue.current !== track) {
       queue.history.push(queue.current);
       if (queue.history.length > 100) queue.history.shift();
     }
     queue.current = track;
+    if (track.requestedById) {
+      this.claimSessionOwner(guildId, track.requestedById);
+    }
+    standby.trackStartedAt = Date.now();
+    standby.trackStartPositionMs = 0;
+  }
+
+  private async playTrackLocked(
+    guildId: string,
+    track: QueueTrack,
+    generation: number
+  ): Promise<boolean> {
+    // If nobody is in VC and we're already running the live 24x7 clock, swap the
+    // track cleanly on the virtual clock instead of pushing dead frames to Lavalink.
+    if (this.emptyChannelStandby.has(guildId) && !this.pendingResumeSeekMs.has(guildId)) {
+      this.resetStandbyToTrack(guildId, track);
+      this.scheduleQueuePreload(guildId);
+      await this.publishState(guildId);
+      return true;
+    }
+
+    // Preserve pendingResumeSeekMs if called by resumeFromEmptyChannelStandby
+    const savedSeekMs = this.pendingResumeSeekMs.get(guildId);
+    this.clearEmptyChannelStandby(guildId);
+    if (savedSeekMs !== undefined) {
+      this.pendingResumeSeekMs.set(guildId, savedSeekMs);
+    }
+    const queue = this.getQueue(guildId);
+    if (queue.current && queue.current !== track) {
+      queue.history.push(queue.current);
+      if (queue.history.length > 100) queue.history.shift();
+    }
+    queue.current = track;
+    if (track.requestedById) {
+      this.claimSessionOwner(guildId, track.requestedById);
+    }
 
     const player = this.shoukaku.players.get(guildId);
     if (!player) {
@@ -2176,7 +2475,8 @@ export class MusicManager {
       if (!queue.current && queue.history.length === 0) return false;
 
       // If track has been playing for > 3 seconds, standard music player behavior is to restart it
-      if (player && (player.position > 3000 || queue.history.length === 0)) {
+      const currentPos = this.getStandbyPositionMs(guildId) ?? player?.position ?? 0;
+      if ((player || this.emptyChannelStandby.has(guildId)) && (currentPos > 3000 || queue.history.length === 0)) {
         if (queue.current) {
           return this.seekPlayerLocked(guildId, 0);
         }
@@ -2211,7 +2511,13 @@ export class MusicManager {
   async setLoopMode(guildId: string, mode: 'off' | 'track' | 'queue'): Promise<void> {
     await this.runGuildOperation(guildId, async () => {
       this.getQueue(guildId).loopMode = mode;
-      if (mode === 'queue') this.scheduleQueuePreload(guildId);
+      if (mode === 'queue') {
+        const dedicated = this.getPreferred24x7NodeName(guildId);
+        if (dedicated) {
+          this.nodeRouter.assignGuild(guildId, dedicated);
+        }
+        this.scheduleQueuePreload(guildId);
+      }
       await this.publishState(guildId);
     });
   }
@@ -2310,9 +2616,11 @@ export class MusicManager {
 
   private async stopLocked(guildId: string): Promise<void> {
     this.invalidatePlayback(guildId);
+    this.clearEmptyChannelStandby(guildId);
     this.clearPreloadDelayTimer(guildId);
     this.preloadDirty.delete(guildId);
     this.consecutivePlaybackFailures.delete(guildId);
+    this.sessionOwners.delete(guildId);
     this.getQueue(guildId).reset();
 
     const player = this.shoukaku.players.get(guildId);
@@ -2326,6 +2634,8 @@ export class MusicManager {
       await this.stop(guildId);
       await this.shoukaku.leaveVoiceChannel(guildId);
       this.queues.delete(guildId);
+      this.clearEmptyChannelStandby(guildId);
+      this.sessionOwners.delete(guildId);
       this.nodeRouter.clearGuildAssignment(guildId);
       this.trackStartRequestedAt.delete(guildId);
       this.clearPreloadDelayTimer(guildId);
@@ -2355,9 +2665,21 @@ export class MusicManager {
   }
 
   private async seekPlayerLocked(guildId: string, positionMs: number): Promise<boolean> {
-    const player = this.shoukaku.players.get(guildId);
     const queue = this.getQueue(guildId);
-    if (!player || !queue.current) return false;
+    if (!queue.current) return false;
+
+    const standby = this.emptyChannelStandby.get(guildId);
+    if (standby) {
+      const duration = queue.current.duration || positionMs;
+      const targetMs = Math.max(0, Math.min(positionMs, duration));
+      standby.trackStartPositionMs = targetMs;
+      standby.trackStartedAt = Date.now();
+      await this.publishState(guildId);
+      return true;
+    }
+
+    const player = this.shoukaku.players.get(guildId);
+    if (!player) return false;
 
     const wasPaused = player.paused;
     const duration = queue.current.duration || positionMs;
@@ -2381,6 +2703,7 @@ export class MusicManager {
     return this.runGuildOperation(guildId, async () => {
       const player = this.shoukaku.players.get(guildId);
       if (!player || !this.getQueue(guildId).current) return false;
+      this.clearEmptyChannelStandby(guildId);
       await player.setPaused(true);
       await this.publishState(guildId);
       return true;
@@ -2388,6 +2711,9 @@ export class MusicManager {
   }
 
   async resume(guildId: string): Promise<boolean> {
+    if (this.emptyChannelStandby.has(guildId)) {
+      return this.resumeFromEmptyChannelStandby(guildId);
+    }
     return this.runGuildOperation(guildId, async () => {
       const player = this.shoukaku.players.get(guildId);
       if (!player || !this.getQueue(guildId).current) return false;
@@ -2402,16 +2728,18 @@ export class MusicManager {
     const player = this.shoukaku.players.get(guildId);
     const bufferedPct = this.bufferingProgress.get(guildId);
     const isBuffering = bufferedPct !== undefined && queue.current !== null;
+    const standbyPos = this.getStandbyPositionMs(guildId);
+    const inStandby = standbyPos !== null && queue.current !== null;
 
     return {
       guildId,
-      isPlaying: !isBuffering && player ? !player.paused && queue.current !== null : false,
-      isPaused: player?.paused || false,
-      isBuffering,
-      bufferProgress: isBuffering ? bufferedPct : queue.current ? 100 : 0,
+      isPlaying: inStandby ? true : !isBuffering && player ? !player.paused && queue.current !== null : false,
+      isPaused: inStandby ? false : player?.paused || false,
+      isBuffering: inStandby ? false : isBuffering,
+      bufferProgress: inStandby ? 100 : isBuffering ? bufferedPct : queue.current ? 100 : 0,
       preloadMode: queue.preloadMode,
       currentTrack: queue.current,
-      positionMs: player?.position || 0,
+      positionMs: inStandby ? standbyPos : player?.position || 0,
       volume: queue.volume,
       loopMode: queue.loopMode,
       autoplay: queue.autoplay,

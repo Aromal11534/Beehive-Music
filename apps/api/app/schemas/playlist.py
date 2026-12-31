@@ -73,3 +73,12 @@ class PlaylistResponse(BaseModel):
 
 class PlaylistDetailResponse(PlaylistResponse):
     tracks: list[PlaylistTrackResponse] = []
+
+
+class PlaylistImageImportResponse(PlaylistResponse):
+    detected_count: int = 0
+    matched_count: int = 0
+    added_count: int = 0
+    skipped_count: int = 0
+    detected_queries: list[str] = []
+    unmatched_queries: list[str] = []

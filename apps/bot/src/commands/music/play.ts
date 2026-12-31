@@ -185,6 +185,12 @@ export async function enqueueTrackList(
   options: { playNext?: boolean; label?: string } = {}
 ): Promise<void> {
   const guildId = interaction.guildId!;
+  const sessionErr = musicManager.getActiveSessionConflictError(guildId, interaction.user.id);
+  if (sessionErr) {
+    await replyOrSend(interaction, { embeds: [errorEmbed(sessionErr)] });
+    return;
+  }
+
   const member = interaction.member as GuildMember | null;
   const channelId = member?.voice?.channel?.id ?? interaction.guild?.voiceStates.cache.get(interaction.user.id)?.channelId;
   if (!channelId) {
@@ -194,6 +200,7 @@ export async function enqueueTrackList(
 
   const limits = await applyGuildDefaultsOnJoin(guildId);
   await musicManager.joinChannel(guildId, channelId);
+  musicManager.claimSessionOwner(guildId, interaction.user.id);
   const queue = musicManager.getQueue(guildId);
   if (limits.maxQueueSize) queue.maxSize = limits.maxQueueSize;
 
@@ -270,6 +277,12 @@ async function handlePlayCommand(
   const voiceErr = voiceControlError(interaction, musicManager, { requireModPermission: false });
   if (voiceErr) {
     await interaction.reply({ embeds: [errorEmbed(voiceErr)], ephemeral: true });
+    return;
+  }
+
+  const sessionErr = musicManager.getActiveSessionConflictError(interaction.guildId!, interaction.user.id);
+  if (sessionErr) {
+    await interaction.reply({ embeds: [errorEmbed(sessionErr)], ephemeral: true });
     return;
   }
 
@@ -369,6 +382,12 @@ export const join: BotCommand = {
       return;
     }
 
+    const sessionErr = musicManager.getActiveSessionConflictError(interaction.guildId!, interaction.user.id);
+    if (sessionErr) {
+      await interaction.reply({ embeds: [errorEmbed(sessionErr)], ephemeral: true });
+      return;
+    }
+
     const member = interaction.member as GuildMember | null;
     const channel = member?.voice?.channel;
     if (!channel) {
@@ -379,6 +398,7 @@ export const join: BotCommand = {
     try {
       await applyGuildDefaultsOnJoin(interaction.guildId!);
       await musicManager.joinChannel(interaction.guildId!, channel.id);
+      musicManager.claimSessionOwner(interaction.guildId!, interaction.user.id);
       await interaction.reply({ embeds: [successEmbed(`Joined **${channel.name}**`)] });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Could not join voice channel.';

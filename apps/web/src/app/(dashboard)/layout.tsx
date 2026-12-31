@@ -5,18 +5,19 @@ import { useRouter, usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
-import { BrandMark, Icon, type IconName } from '@/components/icons';
+import { BrandMark, Icon, RadioLiveIcon, type IconName } from '@/components/icons';
 import { getApiBase } from '@/lib/api';
 import { prefetchApi } from '@/lib/cache';
 import { TopSearchBar } from '@/components/TopSearchBar';
 import { GuildProvider } from '@/context/GuildContext';
-import { PlayerProvider } from '@/context/PlayerContext';
+import { PlayerProvider, usePlayer } from '@/context/PlayerContext';
 import { GlobalPlayer } from '@/components/GlobalPlayer';
 
 const NAV_PREFETCH_PATHS: Record<string, string> = {
   '/playground': '/stats/playground',
   '/playlists': '/playlists',
   '/favorites': '/favorites',
+  '/24x7': '/playlists',
   '/history': '/history?limit=50',
   '/servers': '/guilds/my',
   '/admin': '/users?page=1&page_size=50',
@@ -28,6 +29,7 @@ const navigationTop: Array<{ name: string; href: string; icon: IconName }> = [
   { name: 'Playlists', href: '/playlists', icon: 'disc' },
   { name: 'Favorites', href: '/favorites', icon: 'star' },
   { name: 'Queue', href: '/queue', icon: 'queue' },
+  { name: '24x7 Music', href: '/24x7', icon: 'radio' },
   { name: 'History', href: '/history', icon: 'clock' },
   { name: 'Servers', href: '/servers', icon: 'server' },
 ];
@@ -39,6 +41,55 @@ const adminNav: Array<{ name: string; href: string; icon: IconName }> = [
 const navigationBottom: Array<{ name: string; href: string; icon: IconName }> = [
   { name: 'Settings', href: '/settings', icon: 'settings' },
 ];
+
+function SidebarNav({
+  allNav,
+  pathname,
+  onNavigate,
+}: {
+  allNav: Array<{ name: string; href: string; icon: IconName }>;
+  pathname: string;
+  onNavigate: () => void;
+}) {
+  const { state } = usePlayer();
+  const is24x7Live = Boolean(state?.loop_mode === 'queue' && (state?.is_playing || state?.current_track));
+
+  return (
+    <nav className="flex-1 overflow-y-auto p-4 space-y-1">
+      {allNav.map((item) => {
+        const isActive = pathname === item.href;
+        const showLiveRadio = item.href === '/24x7' && is24x7Live;
+        return (
+          <Link
+            key={item.href}
+            href={item.href}
+            onMouseEnter={() => {
+              const apiPath = NAV_PREFETCH_PATHS[item.href];
+              if (apiPath) prefetchApi(apiPath);
+            }}
+            onFocus={() => {
+              const apiPath = NAV_PREFETCH_PATHS[item.href];
+              if (apiPath) prefetchApi(apiPath);
+            }}
+            onClick={onNavigate}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 ${
+              isActive
+                ? 'bg-amber-500/15 text-amber-400 shadow-sm'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50'
+            }`}
+          >
+            {showLiveRadio ? (
+              <RadioLiveIcon className="h-5 w-5 text-white shrink-0" />
+            ) : (
+              <Icon name={item.icon} className="h-5 w-5 shrink-0" />
+            )}
+            {item.name}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { user, isLoading, isAuthenticated, logout } = useAuth();
@@ -101,34 +152,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </div>
 
           {/* Nav items */}
-          <nav className="flex-1 overflow-y-auto p-4 space-y-1">
-            {allNav.map((item) => {
-              const isActive = pathname === item.href;
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  onMouseEnter={() => {
-                    const apiPath = NAV_PREFETCH_PATHS[item.href];
-                    if (apiPath) prefetchApi(apiPath);
-                  }}
-                  onFocus={() => {
-                    const apiPath = NAV_PREFETCH_PATHS[item.href];
-                    if (apiPath) prefetchApi(apiPath);
-                  }}
-                  onClick={() => setSidebarOpen(false)}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 ${
-                    isActive
-                      ? 'bg-amber-500/15 text-amber-400 shadow-sm'
-                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50'
-                  }`}
-                >
-                  <Icon name={item.icon} className="h-5 w-5" />
-                  {item.name}
-                </Link>
-              );
-            })}
-          </nav>
+          <SidebarNav
+            allNav={allNav}
+            pathname={pathname}
+            onNavigate={() => setSidebarOpen(false)}
+          />
         </aside>
 
         {/* Mobile overlay */}

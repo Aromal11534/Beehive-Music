@@ -389,10 +389,12 @@ test('resolveServerPlaylistRole grants dj to Move+Deafen+Mute voice mods without
       cache: new Map([
         ['admin-user', { permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild) }],
         ['voice-mod', { permissions: new PermissionsBitField(voiceModPerms) }],
+        ['stale-viewer', { permissions: new PermissionsBitField(0n) }],
         ['partial-mod', { permissions: new PermissionsBitField(partialPerms) }],
       ]),
-      fetch: async (id) => {
-        if (id === 'fetched-mod') {
+      fetch: async (target) => {
+        const id = typeof target === 'string' ? target : target?.user;
+        if (id === 'fetched-mod' || id === 'stale-viewer') {
           return { permissions: new PermissionsBitField(voiceModPerms) };
         }
         return null;
@@ -404,6 +406,123 @@ test('resolveServerPlaylistRole grants dj to Move+Deafen+Mute voice mods without
   assert.equal(await resolveServerPlaylistRole(guild, 'admin-user'), 'admin');
   assert.equal(await resolveServerPlaylistRole(guild, 'voice-mod'), 'dj');
   assert.equal(await resolveServerPlaylistRole(guild, 'fetched-mod'), 'dj');
+  assert.equal(await resolveServerPlaylistRole(guild, 'stale-viewer'), 'dj');
   assert.equal(await resolveServerPlaylistRole(guild, 'partial-mod'), 'viewer');
   assert.equal(await resolveServerPlaylistRole(guild, 'unknown-user'), 'viewer');
+});
+
+test('single active session rule blocks non-admins on a second server while exempting admins', () => {
+  const guildA = '111111111111111111';
+  const guildB = '222222222222222222';
+  const qA = new QueueManager();
+  qA.current = {
+    title: 'Song A',
+    author: 'Artist A',
+    url: 'https://example.com/a',
+    identifier: 'a',
+    duration: 180000,
+    source: 'youtube',
+    requestedBy: 'User One',
+    requestedById: 'user-normal',
+  };
+
+  const fakeManager = {
+    client: {
+      guilds: {
+        cache: new Map([
+          [guildA, { name: 'Server One' }],
+          [guildB, { name: 'Server Two' }],
+        ]),
+      },
+    },
+    shoukaku: {
+      connections: new Map([[guildA, { state: 1, channelId: 'vc-1' }]]),
+      players: new Map([[guildA, { track: 'encoded-track' }]]),
+    },
+    queues: new Map([[guildA, qA]]),
+    sessionOwners: new Map([[guildA, 'user-normal']]),
+    isAdminDiscordUser: MusicManager.prototype.isAdminDiscordUser,
+    isGuildVoiceConnected: MusicManager.prototype.isGuildVoiceConnected,
+    isGuildSessionActive: MusicManager.prototype.isGuildSessionActive,
+    claimSessionOwner: MusicManager.prototype.claimSessionOwner,
+    getActiveSessionConflictError: MusicManager.prototype.getActiveSessionConflictError,
+  };
+
+  // Same server is allowed
+  assert.equal(fakeManager.getActiveSessionConflictError(guildA, 'user-normal', false), null);
+  // Different server is blocked for normal user
+  assert.match(
+    fakeManager.getActiveSessionConflictError(guildB, 'user-normal', false),
+    /already have an active music session in Server One/
+  );
+  // Different user is allowed on Server Two
+  assert.equal(fakeManager.getActiveSessionConflictError(guildB, 'user-other', false), null);
+  // Admin user is exempt even when owning Server One
+  assert.equal(fakeManager.getActiveSessionConflictError(guildB, 'user-normal', true), null);
+
+  // Once Server One session stops and disconnects, normal user can start Server Two
+  qA.reset();
+  fakeManager.shoukaku.connections.delete(guildA);
+  fakeManager.shoukaku.players.delete(guildA);
+  assert.equal(fakeManager.getActiveSessionConflictError(guildB, 'user-normal', false), null);
+  assert.equal(fakeManager.sessionOwners.has(guildA), false);
+});
+
+test('getHumanListenerCount counts only non-bot voice members and standby advances live state', () => {
+  const guildId = '111111111111111111';
+  const vcId = 'vc-24x7';
+  const membersEmpty = new Map([['bot-1', { user: { bot: true } }]]);
+  const membersWithHuman = new Map([
+    ['bot-1', { user: { bot: true } }],
+    ['user-1', { user: { bot: false } }],
+  ]);
+
+  const channel = { id: vcId, members: membersEmpty };
+  const fakeManager = {
+    client: {
+      user: { id: 'bot-1' },
+      guilds: {
+        cache: new Map([
+          [guildId, { channels: { cache: new Map([[vcId, channel]]) }, voiceStates: { cache: new Map() } }],
+        ]),
+      },
+    },
+    shoukaku: {
+      connections: new Map([[guildId, { state: 1, channelId: vcId }]]),
+      players: new Map(),
+    },
+    queues: new Map(),
+    bufferingProgress: new Map(),
+    emptyChannelStandby: new Map([
+      [guildId, { trackStartedAt: Date.now() - 12000, trackStartPositionMs: 30000, timer: null }],
+    ]),
+    nodeRouter: { getAssignedNode: () => null, getNodeState: () => null },
+    getQueue(id) {
+      if (!this.queues.has(id)) this.queues.set(id, new QueueManager());
+      return this.queues.get(id);
+    },
+    getDiscordBotVoiceChannelId: MusicManager.prototype.getDiscordBotVoiceChannelId,
+    getHumanListenerCount: MusicManager.prototype.getHumanListenerCount,
+    getStandbyPositionMs: MusicManager.prototype.getStandbyPositionMs,
+    getState: MusicManager.prototype.getState,
+  };
+
+  assert.equal(fakeManager.getHumanListenerCount(guildId), 0);
+  channel.members = membersWithHuman;
+  assert.equal(fakeManager.getHumanListenerCount(guildId), 1);
+
+  const q = fakeManager.getQueue(guildId);
+  q.current = {
+    title: 'Radio Track',
+    author: 'Artist',
+    url: 'https://example.com/radio',
+    identifier: 'r1',
+    duration: 180000,
+    source: 'youtube',
+    requestedBy: 'User',
+  };
+  const state = fakeManager.getState(guildId);
+  assert.equal(state.isPlaying, true);
+  assert.equal(state.isPaused, false);
+  assert.ok(state.positionMs >= 41500 && state.positionMs <= 45000);
 });

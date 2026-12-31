@@ -15,10 +15,12 @@ from app.core.config import get_settings
 logger = logging.getLogger(__name__)
 
 _PLAYLIST_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_VIDEO_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 _SPOTIFY_HOSTS = {"open.spotify.com", "spotify.com"}
-MAX_IMPORT_TRACKS = 200
-SPOTIFY_LOOKUP_CONCURRENCY = 5
+MAX_IMPORT_TRACKS = 1000
+SPOTIFY_LOOKUP_CONCURRENCY = 15
+QUERY_LOOKUP_CONCURRENCY = 8
 
 
 class PlaylistImporter:
@@ -61,6 +63,34 @@ class PlaylistImporter:
         match = re.search(r"list=([a-zA-Z0-9_-]+)", query_or_url)
         return match.group(1) if match else None
 
+    def parse_track_url(self, url: str):
+        cleaned = (url or "").strip()
+        if not cleaned:
+            return None, None
+        parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+        host = (parsed.hostname or "").lower()
+
+        if host in _SPOTIFY_HOSTS and "/track/" in parsed.path:
+            match = re.search(r"track/([a-zA-Z0-9]+)", parsed.path)
+            return ("spotify_track", match.group(1)) if match else (None, None)
+
+        if host == "youtu.be":
+            candidate = parsed.path.lstrip("/").split("/")[0].strip()
+            return ("youtube_track", candidate) if _VIDEO_ID_RE.fullmatch(candidate) else (None, None)
+
+        if host in _YOUTUBE_HOSTS:
+            values = parse_qs(parsed.query).get("v")
+            if values:
+                candidate = values[0].strip()
+                if _VIDEO_ID_RE.fullmatch(candidate):
+                    platform = "youtube_music_track" if host == "music.youtube.com" else "youtube_track"
+                    return platform, candidate
+            if "/shorts/" in parsed.path:
+                candidate = parsed.path.split("/shorts/", 1)[1].split("/")[0].strip()
+                if _VIDEO_ID_RE.fullmatch(candidate):
+                    return "youtube_track", candidate
+        return None, None
+
     async def fetch_playlist(self, url: str):
         platform, pid = self.parse_url(url)
         if not platform or not pid:
@@ -71,6 +101,126 @@ class PlaylistImporter:
         if platform in {"youtube", "youtube_music"}:
             return await self._fetch_youtube_playlist(pid, prefer_music=(platform == "youtube_music"))
         raise ValueError("Unsupported or invalid playlist URL")
+
+    async def fetch_playlist_or_track(self, url: str):
+        playlist_platform, pid = self.parse_url(url)
+        if playlist_platform and pid:
+            return await self.fetch_playlist(url)
+
+        track_platform, tid = self.parse_track_url(url)
+        if not track_platform or not tid:
+            raise ValueError("Unsupported or invalid track or playlist URL")
+
+        if track_platform == "spotify_track":
+            return await self._fetch_spotify_track(tid)
+        return await self._fetch_youtube_track(tid, prefer_music=(track_platform == "youtube_music_track"))
+
+    async def _fetch_spotify_track(self, track_id: str):
+        embed_url = f"https://open.spotify.com/embed/track/{track_id}"
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(embed_url)
+            if resp.status_code != 200:
+                raise ValueError(f"Failed to fetch Spotify track: HTTP {resp.status_code}")
+
+            match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.+?)</script>', resp.text)
+            if not match:
+                raise ValueError("Could not extract track data from Spotify embed.")
+
+            data = json.loads(match.group(1))
+            try:
+                entity = data['props']['pageProps']['state']['data']['entity']
+            except KeyError:
+                raise ValueError("Unexpected Spotify track data structure.")
+
+            title = entity.get('name') or entity.get('title') or ''
+            artists_raw = entity.get('artists') or []
+            if isinstance(artists_raw, list) and artists_raw:
+                author = ", ".join(
+                    a.get('name', '') for a in artists_raw if isinstance(a, dict) and a.get('name')
+                )
+            else:
+                author = entity.get('subtitle') or ''
+            cover_art = None
+            visual = entity.get('visualIdentity') or {}
+            images = visual.get('image') or []
+            if images and isinstance(images[0], dict):
+                cover_art = images[0].get('url')
+            if not cover_art and entity.get('coverArt') and entity['coverArt'].get('sources'):
+                cover_art = entity['coverArt']['sources'][0]['url']
+            duration_ms = int(entity.get('duration') or 0)
+
+            track = await self._fetch_youtube_equivalent(
+                title, author, cover_art, duration_ms, track_id, 0
+            )
+            return {
+                "name": track["track_title"],
+                "description": "",
+                "tracks": [track],
+            }
+
+    async def _fetch_youtube_track(self, video_id: str, *, prefer_music: bool = False):
+        settings = get_settings()
+        canonical_url = (
+            f"https://music.youtube.com/watch?v={video_id}"
+            if prefer_music
+            else f"https://www.youtube.com/watch?v={video_id}"
+        )
+        endpoint = f"http://{settings.lavalink_host}:{settings.lavalink_port}/v4/loadtracks?identifier={quote(canonical_url, safe='')}"
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(endpoint, headers={"Authorization": settings.lavalink_password})
+            if resp.status_code == 200:
+                payload = resp.json()
+                if payload.get("loadType") == "track" and isinstance(payload.get("data"), dict):
+                    info = payload["data"].get("info") or {}
+                    vid = info.get("identifier") or video_id
+                    uri = info.get("uri") or canonical_url
+                    artwork = info.get("artworkUrl") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                    return {
+                        "name": info.get("title") or "Unknown Track",
+                        "description": "",
+                        "tracks": [{
+                            "track_title": info.get("title") or "Unknown Track",
+                            "track_author": info.get("author") or "Unknown Artist",
+                            "track_url": uri,
+                            "track_identifier": vid,
+                            "source": info.get("sourceName") or "youtube",
+                            "duration_ms": int(info.get("length") or 0),
+                            "artwork_url": artwork,
+                            "position": 0,
+                        }],
+                    }
+        except Exception as exc:
+            logger.warning("Lavalink track load error vid=%s error=%s", video_id, type(exc).__name__)
+
+        # Fallback to ytmusicapi
+        try:
+            song = await asyncio.to_thread(self.ytmusic.get_song, video_id)
+            details = (song or {}).get("videoDetails") or {}
+            title = details.get("title")
+            if title:
+                thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+                artwork = thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                length_sec = int(details.get("lengthSeconds") or 0)
+                return {
+                    "name": title,
+                    "description": "",
+                    "tracks": [{
+                        "track_title": title,
+                        "track_author": details.get("author") or "Unknown Artist",
+                        "track_url": canonical_url,
+                        "track_identifier": video_id,
+                        "source": "youtube",
+                        "duration_ms": length_sec * 1000,
+                        "artwork_url": artwork,
+                        "position": 0,
+                    }],
+                }
+        except Exception as exc:
+            logger.warning("YTMusic track load error vid=%s error=%s", video_id, type(exc).__name__)
+
+        raise ValueError("Failed to import YouTube track: video is unavailable or private.")
 
     async def _fetch_youtube_equivalent(self, title: str, author: str, fallback_cover: str, original_duration: int, spotify_id: str, position: int):
         if title:
@@ -108,8 +258,189 @@ class PlaylistImporter:
             "position": position
         }
 
+    async def resolve_search_query(self, query: str, position: int) -> dict | None:
+        """Resolve a free-text track query (e.g., from OCR) to a YouTube Music track."""
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return None
+
+        for search_filter in ("songs", "videos"):
+            try:
+                results = await asyncio.to_thread(
+                    self.ytmusic.search, cleaned, filter=search_filter, limit=1
+                )
+            except Exception as exc:
+                logger.warning("YTMusic OCR search error filter=%s error=%s", search_filter, type(exc).__name__)
+                continue
+
+            if not results or not isinstance(results[0], dict):
+                continue
+            res = results[0]
+            video_id = res.get("videoId")
+            if not video_id:
+                continue
+
+            artists = ", ".join(
+                a["name"] for a in (res.get("artists") or []) if isinstance(a, dict) and a.get("name")
+            )
+            thumbnails = res.get("thumbnails") or []
+            artwork_url = (
+                thumbnails[-1].get("url")
+                if thumbnails and isinstance(thumbnails[-1], dict)
+                else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+            )
+            duration_sec = res.get("duration_seconds") or 0
+            return {
+                "track_title": res.get("title") or cleaned,
+                "track_author": artists or "Unknown Artist",
+                "track_url": f"https://music.youtube.com/watch?v={video_id}",
+                "track_identifier": video_id,
+                "source": "youtube",
+                "duration_ms": int(duration_sec) * 1000 if duration_sec else 0,
+                "artwork_url": artwork_url,
+                "position": position,
+            }
+
+        return None
+
+    async def resolve_queries(self, queries: list[str], *, name: str = "Screenshot Import") -> dict:
+        """Resolve multiple OCR-extracted song queries concurrently into deduplicated tracks."""
+        semaphore = asyncio.Semaphore(QUERY_LOOKUP_CONCURRENCY)
+
+        async def _lookup(query: str, idx: int):
+            async with semaphore:
+                track = await self.resolve_search_query(query, idx)
+                return query, track
+
+        pairs = await asyncio.gather(*(_lookup(q, i) for i, q in enumerate(queries)))
+        tracks: list[dict] = []
+        unmatched: list[str] = []
+        seen_urls: set[str] = set()
+
+        for query, track in pairs:
+            if not track:
+                unmatched.append(query)
+                continue
+            url = track.get("track_url") or ""
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            track["position"] = len(tracks)
+            tracks.append(track)
+
+        return {
+            "name": name,
+            "description": "Imported from screenshot",
+            "tracks": tracks,
+            "detected_queries": queries,
+            "unmatched_queries": unmatched,
+        }
+
     async def _fetch_spotify(self, pid: str):
-        # We use the unauthenticated Spotify Embed player to bypass API restrictions
+        if self.sp is not None:
+            try:
+                api_result = await self._fetch_spotify_api(pid)
+                if api_result and api_result["tracks"]:
+                    return api_result
+            except Exception as exc:
+                logger.warning(
+                    "Spotify Web API playlist fetch failed pid=%s error=%s; falling back to embed",
+                    pid,
+                    type(exc).__name__,
+                )
+
+        return await self._fetch_spotify_embed(pid)
+
+    def _fetch_spotify_api_pages(self, pid: str):
+        meta = self.sp.playlist(pid, fields="name,description,images") or {}
+        playlist_name = meta.get("name") or "Unknown Spotify Playlist"
+        description = meta.get("description") or ""
+        images = meta.get("images") or []
+        playlist_cover = (
+            images[0].get("url")
+            if images and isinstance(images[0], dict)
+            else None
+        )
+
+        raw_entries: list[dict] = []
+        offset = 0
+        page_size = 100
+        while len(raw_entries) < MAX_IMPORT_TRACKS:
+            page = self.sp.playlist_items(pid, limit=page_size, offset=offset) or {}
+            items = page.get("items") or []
+            if not items:
+                break
+
+            for entry in items:
+                if len(raw_entries) >= MAX_IMPORT_TRACKS:
+                    break
+                if not isinstance(entry, dict) or entry.get("is_local"):
+                    continue
+                # Spotify's newer API schema returns entries under "item"; older responses use "track".
+                track_obj = entry.get("item") or entry.get("track")
+                if not isinstance(track_obj, dict) or track_obj.get("is_local"):
+                    continue
+                title = (track_obj.get("name") or "").strip()
+                if not title:
+                    continue
+                artists_raw = track_obj.get("artists") or []
+                author = ", ".join(
+                    a.get("name", "")
+                    for a in artists_raw
+                    if isinstance(a, dict) and a.get("name")
+                )
+                album = track_obj.get("album") or {}
+                album_images = album.get("images") or []
+                cover_art = (
+                    album_images[0].get("url")
+                    if album_images and isinstance(album_images[0], dict)
+                    else playlist_cover
+                )
+                raw_entries.append({
+                    "title": title,
+                    "author": author,
+                    "cover_art": cover_art,
+                    "duration_ms": int(track_obj.get("duration_ms") or 0),
+                    "spotify_id": track_obj.get("id") or "",
+                })
+
+            if not page.get("next"):
+                break
+            offset += len(items)
+
+        return playlist_name, description, raw_entries
+
+    async def _fetch_spotify_api(self, pid: str):
+        playlist_name, description, raw_entries = await asyncio.to_thread(
+            self._fetch_spotify_api_pages, pid
+        )
+        if not raw_entries:
+            raise ValueError("Spotify playlist is empty or private.")
+
+        semaphore = asyncio.Semaphore(SPOTIFY_LOOKUP_CONCURRENCY)
+
+        async def resolve_entry(entry: dict, idx: int):
+            async with semaphore:
+                return await self._fetch_youtube_equivalent(
+                    entry["title"],
+                    entry["author"],
+                    entry["cover_art"],
+                    entry["duration_ms"],
+                    entry["spotify_id"],
+                    idx,
+                )
+
+        tracks = await asyncio.gather(*(
+            resolve_entry(entry, i) for i, entry in enumerate(raw_entries)
+        ))
+        return {
+            "name": playlist_name,
+            "description": description,
+            "tracks": tracks,
+        }
+
+    async def _fetch_spotify_embed(self, pid: str):
+        # Fallback when Spotify Web API credentials are unavailable or fail (Spotify caps embed at 100 tracks)
         embed_url = f"https://open.spotify.com/embed/playlist/{pid}"
 
         async with httpx.AsyncClient(timeout=10.0) as client:

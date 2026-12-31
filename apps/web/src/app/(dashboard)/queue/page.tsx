@@ -7,6 +7,7 @@ import type { PlayerTrack, PlaylistSummary } from '@/lib/types';
 import { Icon } from '@/components/icons';
 import { toast } from 'sonner';
 import { usePlayer } from '@/context/PlayerContext';
+import { useGuilds } from '@/context/GuildContext';
 import {
   DndContext,
   closestCenter,
@@ -131,6 +132,8 @@ function SortableQueueItem({
 
 export default function QueuePage() {
   const { state, sendCommand, connectionError } = usePlayer();
+  const { guilds, selectedGuild } = useGuilds();
+  const activeGuildDbId = guilds.find((g) => g.guild?.discord_guild_id === selectedGuild)?.guild_id ?? null;
   const queue = Array.isArray(state?.queue) ? state.queue : [];
 
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
@@ -138,10 +141,29 @@ export default function QueuePage() {
   const [targetTrack, setTargetTrack] = useState<PlayerTrack | null>(null);
 
   useEffect(() => {
-    api.get<PlaylistSummary[]>('/playlists').then((data) => {
-      setPlaylists(Array.isArray(data) ? data : []);
-    }).catch(() => { });
-  }, []);
+    let active = true;
+    const personalReq = api.get<PlaylistSummary[]>('/playlists').catch(() => [] as PlaylistSummary[]);
+    const serverReq = activeGuildDbId
+      ? api.get<PlaylistSummary[]>(`/guilds/${activeGuildDbId}/playlists`).catch(() => [] as PlaylistSummary[])
+      : Promise.resolve([] as PlaylistSummary[]);
+
+    void Promise.all([personalReq, serverReq]).then(([personal, server]) => {
+      if (!active) return;
+      const merged: PlaylistSummary[] = [];
+      const seen = new Set<number>();
+      for (const p of [...(Array.isArray(personal) ? personal : []), ...(Array.isArray(server) ? server : [])]) {
+        if (!seen.has(p.id)) {
+          seen.add(p.id);
+          merged.push(p);
+        }
+      }
+      setPlaylists(merged);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [activeGuildDbId, showPlaylistMenu]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -351,7 +373,9 @@ export default function QueuePage() {
                       </div>
                       <div className="flex-1 min-w-0">
                         <p className="font-semibold text-zinc-200 group-hover:text-white transition truncate">{playlist.name}</p>
-                        <p className="text-xs text-zinc-500 uppercase tracking-wider mt-0.5">{playlist.track_count || 0} tracks</p>
+                        <p className="text-xs text-zinc-500 mt-0.5">
+                          {playlist.track_count || 0} tracks &bull; <span className="capitalize">{playlist.playlist_type}</span> Playlist
+                        </p>
                       </div>
                       <Icon name="plus" className="w-4 h-4 text-zinc-600 group-hover:text-amber-400 transition shrink-0" />
                     </button>

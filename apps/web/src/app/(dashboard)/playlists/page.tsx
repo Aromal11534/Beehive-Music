@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useReducer, useState, Suspense } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, Suspense } from 'react';
 import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
@@ -24,6 +24,23 @@ interface ImportPlaylistPayload {
   url: string;
   playlist_type: 'personal' | 'server';
   owner_guild_id?: number;
+}
+
+interface ImageImportResponse extends PlaylistSummary {
+  detected_count: number;
+  matched_count: number;
+  added_count: number;
+  skipped_count: number;
+  detected_queries: string[];
+  unmatched_queries: string[];
+}
+
+const MAX_IMPORT_IMAGE_BYTES = 8 * 1024 * 1024;
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function getErrorMessage(error: unknown, fallback: string) {
@@ -74,7 +91,13 @@ function PlaylistsContent() {
   const [showImportModal, setShowImportModal] = useState(false);
   const [newName, setNewName] = useState('');
   const [importUrl, setImportUrl] = useState('');
+  const [importImage, setImportImage] = useState<File | null>(null);
+  const [importImagePreview, setImportImagePreview] = useState<string | null>(null);
+  const [importPlaylistName, setImportPlaylistName] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
   const [importing, setImporting] = useState(false);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [showDropdown, setShowDropdown] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
@@ -139,10 +162,133 @@ function PlaylistsContent() {
     return () => { active = false; };
   }, [savedId, detailRevision]);
 
+  useEffect(() => {
+    return () => {
+      if (importImagePreview) URL.revokeObjectURL(importImagePreview);
+    };
+  }, [importImagePreview]);
+
+  const clearImportImage = useCallback(() => {
+    setImportImage(null);
+    setImportImagePreview((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    if (importFileInputRef.current) importFileInputRef.current.value = '';
+  }, []);
+
+  const resetImportModal = useCallback(() => {
+    setImportUrl('');
+    setImportPlaylistName('');
+    setImportError(null);
+    setIsDraggingImage(false);
+    clearImportImage();
+  }, [clearImportImage]);
+
+  const closeImportModal = useCallback(() => {
+    if (importing) return;
+    setShowImportModal(false);
+    resetImportModal();
+  }, [importing, resetImportModal]);
+
+  const attachImportImage = useCallback((file: File) => {
+    if (!file.type.startsWith('image/')) {
+      setImportError('Please paste or select a valid image (PNG, JPG, WebP).');
+      return;
+    }
+    if (file.size > MAX_IMPORT_IMAGE_BYTES) {
+      setImportError(`Image is too large (max ${MAX_IMPORT_IMAGE_BYTES / (1024 * 1024)} MB).`);
+      return;
+    }
+    const previewUrl = URL.createObjectURL(file);
+    setImportImage(file);
+    setImportImagePreview((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return previewUrl;
+    });
+    setImportUrl('');
+    setImportError(null);
+  }, []);
+
+  const handleImportPaste = useCallback((e: React.ClipboardEvent<HTMLElement>) => {
+    if (importing) return;
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageItem = items.find((item) => item.kind === 'file' && item.type.startsWith('image/'));
+    if (!imageItem) return;
+
+    const file = imageItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    attachImportImage(file);
+  }, [importing, attachImportImage]);
+
+  const handleImportDrop = useCallback((e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingImage(false);
+    if (importing) return;
+    const file = e.dataTransfer?.files?.[0];
+    if (file) attachImportImage(file);
+  }, [importing, attachImportImage]);
+
+  const runImageImport = async (file: File) => {
+    setImporting(true);
+    setImportError(null);
+    try {
+      const formData = new FormData();
+      const extension = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+      const namedFile = file.name ? file : new File([file], `screenshot.${extension}`, { type: file.type || 'image/png' });
+      formData.append('file', namedFile);
+
+      let result: ImageImportResponse;
+      if (savedId !== null) {
+        result = await api.upload<ImageImportResponse>(`/playlists/${savedId}/import-image`, formData);
+        invalidateCache(`/playlists/${savedId}`);
+        reloadDetail();
+      } else {
+        formData.append('playlist_type', activeTab);
+        if (importPlaylistName.trim()) {
+          formData.append('name', importPlaylistName.trim());
+        }
+        if (activeTab === 'server') {
+          const g = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
+          if (!g || !g.guild_id) {
+            setImportError('Cannot import server playlist: no server selected.');
+            return;
+          }
+          formData.append('owner_guild_id', String(g.guild_id));
+        }
+        result = await api.upload<ImageImportResponse>('/playlists/import-image', formData);
+        invalidateCache('/playlists');
+        if (serverPlaylistsPath) invalidateCache(serverPlaylistsPath);
+        router.push(`/playlists?id=${result.id}&name=${encodeURIComponent(result.name)}`);
+      }
+
+      const extras: string[] = [];
+      if (result.skipped_count > 0) extras.push(`${result.skipped_count} duplicate`);
+      if (result.unmatched_queries?.length > 0) extras.push(`${result.unmatched_queries.length} unmatched`);
+      const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : '';
+      toast.success(
+        `Imported ${result.added_count} ${result.added_count === 1 ? 'track' : 'tracks'} from screenshot${suffix}`
+      );
+
+      setShowImportModal(false);
+      resetImportModal();
+      reloadList();
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to scan screenshot.');
+      setImportError(msg);
+      toast.error(msg);
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const runPlaylistImport = async (rawUrl: string) => {
     const cleanUrl = rawUrl.trim();
     if (!cleanUrl) return;
     setImporting(true);
+    setImportError(null);
 
     try {
       if (savedId !== null) {
@@ -154,7 +300,7 @@ function PlaylistsContent() {
         if (activeTab === 'server') {
           const g = guilds.find(g => g.guild?.discord_guild_id === selectedGuild);
           if (!g || !g.guild_id) {
-            alert("Cannot import server playlist: no server selected.");
+            setImportError('Cannot import server playlist: no server selected.');
             return;
           }
           payload.owner_guild_id = g.guild_id;
@@ -165,13 +311,15 @@ function PlaylistsContent() {
         router.push(`/playlists?id=${p.id}&name=${encodeURIComponent(p.name)}`);
       }
 
-      setImportUrl('');
+      resetImportModal();
       setNewName('');
       setShowImportModal(false);
       setShowCreate(false);
       reloadList();
     } catch (err: unknown) {
-      alert(getErrorMessage(err, "Failed to import playlist."));
+      const msg = getErrorMessage(err, 'Failed to import playlist.');
+      setImportError(msg);
+      toast.error(msg);
     } finally {
       setImporting(false);
     }
@@ -212,6 +360,10 @@ function PlaylistsContent() {
 
   const importPlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importImage) {
+      await runImageImport(importImage);
+      return;
+    }
     await runPlaylistImport(importUrl);
   };
 
@@ -721,8 +873,23 @@ function PlaylistsContent() {
 
       {/* Import Modal */}
       {showImportModal && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pointer-events-auto animate-fade-in" onClick={(e) => { if (e.target === e.currentTarget && !importing) setShowImportModal(false) }}>
-          <div className="relative w-full max-w-md overflow-hidden rounded-2xl bg-zinc-900 border border-white/10 shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200">
+        <div
+          className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pointer-events-auto animate-fade-in"
+          onClick={(e) => { if (e.target === e.currentTarget && !importing) closeImportModal() }}
+          onPaste={handleImportPaste}
+        >
+          <div
+            className={`relative w-full max-w-md overflow-hidden rounded-2xl bg-zinc-900 border shadow-2xl flex flex-col animate-in fade-in zoom-in-95 duration-200 transition-colors ${
+              isDraggingImage ? 'border-emerald-400/70' : 'border-white/10'
+            }`}
+            onDragOver={(e) => { e.preventDefault(); if (!importing) setIsDraggingImage(true); }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setIsDraggingImage(false);
+              }
+            }}
+            onDrop={handleImportDrop}
+          >
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.15),_transparent_80%)] pointer-events-none" />
 
             <div className="relative px-6 py-5 border-b border-white/5 flex justify-between items-start gap-3">
@@ -731,39 +898,138 @@ function PlaylistsContent() {
                   {selectedPlaylist ? `Import into ${selectedPlaylist.name}` : 'Import Playlist'}
                 </h3>
                 <p className="text-xs text-zinc-400">
-                  Paste a Spotify, YouTube, or YouTube Music link.
+                  Paste a Spotify, YouTube, or YT Music link — or <span className="text-zinc-200 font-medium">Ctrl+V</span> a screenshot of songs.
                 </p>
               </div>
-              <button disabled={importing} onClick={() => setShowImportModal(false)} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0 disabled:opacity-50">
+              <button disabled={importing} onClick={closeImportModal} className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition shrink-0 disabled:opacity-50">
                 <Icon name="x" className="w-4 h-4" />
               </button>
             </div>
 
             <div className="relative p-6">
-              <form onSubmit={importPlaylist} className="space-y-5">
-                <div>
-                  <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider mb-2">Playlist Link</label>
-                  <input
-                    type="text"
-                    value={importUrl}
-                    onChange={(e) => setImportUrl(e.target.value)}
-                    placeholder="https://youtube.com/playlist?list=... or https://open.spotify.com/playlist/..."
-                    className="w-full px-4 py-3 bg-black/40 border border-white/10 rounded-xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition text-sm"
-                    autoFocus
-                    disabled={importing}
-                  />
-                </div>
+              <form onSubmit={importPlaylist} className="space-y-4">
+                <input
+                  ref={importFileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) attachImportImage(file);
+                  }}
+                />
+
+                {!importImage ? (
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider mb-2">
+                      {selectedPlaylist ? 'Track, Playlist Link, or Screenshot' : 'Playlist Link or Screenshot'}
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        type="text"
+                        value={importUrl}
+                        onChange={(e) => {
+                          setImportUrl(e.target.value);
+                          if (importError) setImportError(null);
+                        }}
+                        onPaste={handleImportPaste}
+                        placeholder={
+                          selectedPlaylist
+                            ? 'Paste a link or Ctrl+V a screenshot...'
+                            : 'Paste a playlist link or Ctrl+V a screenshot...'
+                        }
+                        className="w-full pl-4 pr-11 py-3 bg-black/40 border border-white/10 rounded-xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition text-sm"
+                        autoFocus
+                        disabled={importing}
+                      />
+                      <button
+                        type="button"
+                        disabled={importing}
+                        onClick={() => importFileInputRef.current?.click()}
+                        title="Upload a screenshot image (or press Ctrl+V)"
+                        aria-label="Upload a screenshot image"
+                        className="absolute right-2 p-1.5 rounded-lg text-zinc-400 hover:text-emerald-400 hover:bg-white/10 transition disabled:opacity-50"
+                      >
+                        <Icon name="image" className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {!selectedPlaylist && (
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider mb-2">
+                          Playlist Name <span className="text-zinc-500 normal-case">(optional)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={importPlaylistName}
+                          onChange={(e) => setImportPlaylistName(e.target.value)}
+                          placeholder="Screenshot Import"
+                          className="w-full px-4 py-2.5 bg-black/40 border border-white/10 rounded-xl text-white placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 transition text-sm"
+                          disabled={importing}
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <label className="block text-xs font-medium text-emerald-400 uppercase tracking-wider">
+                          Screenshot Ready for OCR
+                        </label>
+                        <button
+                          type="button"
+                          disabled={importing}
+                          onClick={clearImportImage}
+                          className="text-xs text-zinc-400 hover:text-white transition disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                      <div className="relative rounded-xl border border-emerald-500/30 bg-black/50 p-2 overflow-hidden">
+                        {importImagePreview && (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={importImagePreview}
+                            alt="Pasted screenshot preview"
+                            className="w-full max-h-48 object-contain rounded-lg bg-zinc-950/60"
+                          />
+                        )}
+                        <div className="mt-2 flex items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
+                          <span className="truncate">{importImage.name || 'Pasted screenshot'} • {formatFileSize(importImage.size)}</span>
+                          <span className="shrink-0 text-zinc-500">Ctrl+V to replace</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {importError && (
+                  <div className="rounded-xl border border-red-500/20 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200 leading-relaxed">
+                    {importError}
+                  </div>
+                )}
+
                 <div className="flex gap-2.5 justify-end pt-2">
-                  <button type="button" disabled={importing} onClick={() => setShowImportModal(false)} className="px-5 py-2.5 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-medium transition disabled:opacity-50">
+                  <button type="button" disabled={importing} onClick={closeImportModal} className="px-5 py-2.5 bg-white/5 hover:bg-white/10 text-white rounded-xl text-sm font-medium transition disabled:opacity-50">
                     Cancel
                   </button>
-                  <button type="submit" disabled={!importUrl.trim() || importing} className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-semibold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={(!importUrl.trim() && !importImage) || importing}
+                    className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-sm font-semibold transition shadow-lg shadow-emerald-500/20 flex items-center gap-2"
+                  >
                     {importing ? (
                       <>
                         <Icon name="loader" className="w-4 h-4 animate-spin" />
-                        Importing...
+                        {importImage ? 'Scanning & Importing...' : 'Importing...'}
                       </>
-                    ) : 'Import Playlist'}
+                    ) : importImage ? (
+                      'Scan & Import'
+                    ) : selectedPlaylist ? (
+                      'Import'
+                    ) : (
+                      'Import Playlist'
+                    )}
                   </button>
                 </div>
               </form>

@@ -91,6 +91,36 @@ select:-webkit-autofill {
   animation-play-state: paused;
 }
 
+@keyframes radioWaveGlow {
+  0%, 100% {
+    opacity: 0.25;
+    filter: drop-shadow(0 0 0px rgba(255, 255, 255, 0));
+  }
+  25% {
+    opacity: 1;
+    filter: drop-shadow(0 0 4px rgba(255, 255, 255, 0.95));
+  }
+  55% {
+    opacity: 0.4;
+    filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.25));
+  }
+}
+
+.radio-wave-dot {
+  animation: radioWaveGlow 1.8s ease-in-out infinite;
+  animation-delay: 0s;
+}
+
+.radio-wave-inner {
+  animation: radioWaveGlow 1.8s ease-in-out infinite;
+  animation-delay: 0.22s;
+}
+
+.radio-wave-outer {
+  animation: radioWaveGlow 1.8s ease-in-out infinite;
+  animation-delay: 0.44s;
+}
+
 .mask-image-linear {
   mask-image: linear-gradient(to top, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%);
   -webkit-mask-image: linear-gradient(to top, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%);

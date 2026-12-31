@@ -135,19 +135,39 @@ export function GlobalPlayer() {
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [localVolume, setLocalVolume] = useState<number | null>(null);
   const [isTogglingPreload, setIsTogglingPreload] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
   const [optimisticPreload, setOptimisticPreload] = useState<{ guildId: string; value: boolean } | null>(null);
   const volumeThrottleRef = useRef<number>(0);
   const pendingVolumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestVolumeRef = useRef<number | null>(null);
 
+  const activeGuildDbId = guilds.find((g) => g.guild?.discord_guild_id === selectedGuild)?.guild_id ?? null;
+
   useEffect(() => {
-    api.get<PlaylistSummary[]>('/playlists').then((data) => {
-      setPlaylists(Array.isArray(data) ? data : []);
-    }).catch(() => { });
+    let active = true;
+    const personalReq = api.get<PlaylistSummary[]>('/playlists').catch(() => [] as PlaylistSummary[]);
+    const serverReq = activeGuildDbId
+      ? api.get<PlaylistSummary[]>(`/guilds/${activeGuildDbId}/playlists`).catch(() => [] as PlaylistSummary[])
+      : Promise.resolve([] as PlaylistSummary[]);
+
+    void Promise.all([personalReq, serverReq]).then(([personal, server]) => {
+      if (!active) return;
+      const merged: PlaylistSummary[] = [];
+      const seen = new Set<number>();
+      for (const p of [...(Array.isArray(personal) ? personal : []), ...(Array.isArray(server) ? server : [])]) {
+        if (!seen.has(p.id)) {
+          seen.add(p.id);
+          merged.push(p);
+        }
+      }
+      setPlaylists(merged);
+    });
+
     return () => {
+      active = false;
       if (pendingVolumeTimerRef.current) clearTimeout(pendingVolumeTimerRef.current);
     };
-  }, []);
+  }, [activeGuildDbId, showPlaylistMenu]);
 
   const track = state?.current_track;
   const currentTitle = getTrackTitle(track);
@@ -204,6 +224,31 @@ export function GlobalPlayer() {
         console.error('Add to playlist error:', error);
         toast.error('Failed to add to playlist');
       }
+    }
+  };
+
+  const handleDownloadTrack = async () => {
+    if (!selectedGuild || !track || isDownloading) return;
+    const titleSnapshot = currentTitle || 'track';
+    setIsDownloading(true);
+    const toastId = `download-${selectedGuild}`;
+    toast.loading('Preparing to download', { id: toastId });
+    try {
+      const { blob, filename } = await api.download(`/player/${selectedGuild}/download`);
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename || `${titleSnapshot}.mp3`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+      toast.success(`Downloaded "${titleSnapshot}"`, { id: toastId });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to download audio.';
+      toast.error(message, { id: toastId });
+    } finally {
+      setIsDownloading(false);
     }
   };
 
@@ -384,6 +429,17 @@ export function GlobalPlayer() {
                 }`}
               />
             </span>
+          </button>
+          <button
+            type="button"
+            disabled={!selectedGuild || !track || isDownloading}
+            onClick={() => void handleDownloadTrack()}
+            title={isDownloading ? 'Preparing to download' : 'Download current track'}
+            aria-label="Download current track"
+            aria-busy={isDownloading}
+            className="text-zinc-400 transition hover:text-white disabled:cursor-not-allowed disabled:opacity-40 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30 rounded"
+          >
+            <Icon name={isDownloading ? 'loader' : 'download'} className={isDownloading ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} />
           </button>
           <div className="flex items-center gap-2 w-32">
             <button

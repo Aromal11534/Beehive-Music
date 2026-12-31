@@ -49,7 +49,9 @@ interface WebPlayRequest {
   track?: WebPlayableTrack;
   tracks?: WebPlayableTrack[];
   action?: string;
+  loop_mode?: 'off' | 'track' | 'queue';
   user_discord_id?: string;
+  is_admin?: boolean;
   max_queue_size?: number;
   max_song_duration_ms?: number;
 }
@@ -81,7 +83,11 @@ async function acknowledgeWebCommand(
   }));
 }
 
-function isValidSignedLeaveCommand(guildId: string, command: Record<string, unknown>): boolean {
+function isValidSignedAdminCommand(
+  guildId: string,
+  action: 'leave' | 'admin_disconnect',
+  command: Record<string, unknown>
+): boolean {
   if (!config.internalApiToken || config.internalApiToken.length < 32) return false;
   const userId = typeof command.user_id === 'string' ? command.user_id : '';
   const issuedAt = typeof command.issued_at === 'number' ? command.issued_at : 0;
@@ -89,7 +95,7 @@ function isValidSignedLeaveCommand(guildId: string, command: Record<string, unkn
   if (!userId || !issuedAt || !/^[a-f0-9]{64}$/.test(signature)) return false;
   if (Math.abs(Math.floor(Date.now() / 1000) - issuedAt) > 30) return false;
 
-  const payload = `${guildId}:leave:${userId}:${issuedAt}`;
+  const payload = `${guildId}:${action}:${userId}:${issuedAt}`;
   const expected = createHmac('sha256', config.internalApiToken).update(payload).digest();
   const provided = Buffer.from(signature, 'hex');
   return provided.length === expected.length && timingSafeEqual(provided, expected);
@@ -151,7 +157,25 @@ async function main() {
   });
 
   client.on(Events.VoiceStateUpdate, (oldState, newState) => {
-    if (!client.user || oldState.id !== client.user.id) return;
+    if (!client.user) return;
+    if (oldState.id !== client.user.id) {
+      if (!newState.member?.user?.bot && oldState.channelId !== newState.channelId) {
+        const activeChannelId = musicManager.shoukaku.connections.get(newState.guild.id)?.channelId;
+        if (activeChannelId) {
+          if (newState.channelId === activeChannelId) {
+            // A human joined the bot's active voice channel — resume live audio if in 24x7 standby.
+            void musicManager.resumeFromEmptyChannelStandby(newState.guild.id).catch((err) => {
+              console.error(`[24x7] Failed to resume standby in guild ${newState.guild.id}:`, err);
+            });
+          } else if (oldState.channelId === activeChannelId) {
+            // A human left the bot's active voice channel — hand over immediately to the live clock
+            // so the dashboard never freezes during Lavalink's ~70s empty-channel cleanup window.
+            musicManager.handleVoiceChannelBecameEmpty(newState.guild.id);
+          }
+        }
+      }
+      return;
+    }
     if (oldState.channelId !== newState.channelId) {
       if (oldState.channelId) {
         void presenceSync.clearVoiceChannel(oldState.channelId);
@@ -264,7 +288,8 @@ async function main() {
           (targetId !== undefined && typeof targetId !== 'string')) {
         throw new Error('Invalid queue item ID.');
       }
-      if (command.action !== 'leave') {
+      const isSignedAction = command.action === 'leave' || command.action === 'admin_disconnect';
+      if (!isSignedAction && !musicManager.is24x7RemoteControlAllowed(guildId)) {
         const controllerChannel = await getAuthorizedVoiceChannel(guildId, command.user_id);
         if (!controllerChannel) {
           throw new Error('Join the bot in its Discord voice channel to use player controls.');
@@ -330,8 +355,18 @@ async function main() {
         case 'stop':
           await musicManager.stop(guildId);
           break;
+        case 'admin_disconnect': {
+          if (!isValidSignedAdminCommand(guildId, 'admin_disconnect', command)) {
+            console.warn(`[WebCommand] Rejected invalid signed admin_disconnect command for guild ${guildId}`);
+            throw new Error('Unauthorized disconnect command.');
+          }
+          console.log(`[WebCommand] Admin disconnecting player session in guild ${guildId} (by ${command.user_id}).`);
+          await musicManager.disconnect(guildId);
+          await redis.del(`player_state:${guildId}`).catch(() => undefined);
+          break;
+        }
         case 'leave': {
-          if (!isValidSignedLeaveCommand(guildId, command)) {
+          if (!isValidSignedAdminCommand(guildId, 'leave', command)) {
             console.warn(`[WebCommand] Rejected invalid signed leave command for guild ${guildId}`);
             break;
           }
@@ -561,14 +596,34 @@ async function main() {
 
     const guild = client.guilds.cache.get(guild_id);
     if (!guild) throw new Error('The bot is not in this Discord server');
-    const voiceChannelId = await resolveUserVoiceChannelId(guild, user_discord_id);
+    let voiceChannelId = await resolveUserVoiceChannelId(guild, user_discord_id);
+    const canReuse24x7Channel = musicManager.is24x7RemoteControlAllowed(guild_id);
+    if (!voiceChannelId && canReuse24x7Channel) {
+      voiceChannelId = musicManager.shoukaku.connections.get(guild_id)?.channelId ?? null;
+    }
     if (!voiceChannelId) {
       throw new Error('Join a voice channel before starting playback');
     }
 
+    const sessionErr = musicManager.getActiveSessionConflictError(
+      guild_id,
+      user_discord_id,
+      Boolean(data.is_admin)
+    );
+    if (sessionErr) {
+      throw new Error(sessionErr);
+    }
+
+    if (data.loop_mode === 'off' || data.loop_mode === 'track' || data.loop_mode === 'queue') {
+      musicManager.getQueue(guild_id).loopMode = data.loop_mode;
+    }
+
     // Validate and join before changing queue state. This makes a rejected voice
     // request side-effect free and prevents joining an unrelated occupied room.
-    await musicManager.joinChannel(guild_id, voiceChannelId);
+    if (!canReuse24x7Channel) {
+      await musicManager.joinChannel(guild_id, voiceChannelId);
+    }
+    musicManager.claimSessionOwner(guild_id, user_discord_id);
 
     const tracksToAdd = Array.isArray(tracks) ? tracks : track ? [track] : [];
     if (tracksToAdd.length === 0) throw new Error('No playable tracks were provided');

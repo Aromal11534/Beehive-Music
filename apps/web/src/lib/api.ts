@@ -210,6 +210,60 @@ class ApiClient {
   upload<T = unknown>(endpoint: string, formData: FormData) {
     return this.request<T>(endpoint, { method: 'POST', body: formData, isFormData: true });
   }
+
+  async download(endpoint: string): Promise<{ blob: Blob; filename: string | null; contentType: string | null }> {
+    const buildHeaders = (): Record<string, string> => {
+      const token = this.getToken();
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    };
+
+    const apiBase = getApiBase();
+    let response = await fetch(`${apiBase}${endpoint}`, {
+      method: 'GET',
+      headers: buildHeaders(),
+      cache: 'no-store',
+    });
+
+    if (response.status === 401 && this.getRefreshToken()) {
+      const refreshed = await this.refreshTokens();
+      if (refreshed) {
+        response = await fetch(`${apiBase}${endpoint}`, {
+          method: 'GET',
+          headers: buildHeaders(),
+          cache: 'no-store',
+        });
+      }
+    }
+
+    if (!response.ok) {
+      const errorData = await response.json().catch((): ApiErrorResponse => ({ detail: 'Download failed' })) as ApiErrorResponse;
+      const detail = errorData.detail ?? errorData.message ?? 'Download failed';
+      const message = typeof detail === 'string' ? detail : JSON.stringify(detail);
+      throw new ApiError(response.status, message, detail);
+    }
+
+    const disposition = response.headers.get('Content-Disposition') || '';
+    let filename: string | null = null;
+    const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        filename = decodeURIComponent(utf8Match[1].trim());
+      } catch {
+        filename = null;
+      }
+    }
+    if (!filename) {
+      const plainMatch = disposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+      if (plainMatch?.[1]) filename = plainMatch[1].trim();
+    }
+
+    const blob = await response.blob();
+    return {
+      blob,
+      filename,
+      contentType: response.headers.get('Content-Type'),
+    };
+  }
 }
 
 export class ApiError extends Error {

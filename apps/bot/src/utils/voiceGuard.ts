@@ -138,7 +138,7 @@ export async function resolveServerPlaylistRole(
   guild: Pick<Guild, 'ownerId'> & {
     members?: {
       cache?: { get(id: string): GuildMember | undefined };
-      fetch?(id: string): Promise<GuildMember>;
+      fetch?(options: string | { user: string; force?: boolean }): Promise<GuildMember>;
     };
   },
   discordUserId: string
@@ -148,8 +148,12 @@ export async function resolveServerPlaylistRole(
     return 'admin';
   }
 
-  const cached = guild.members?.cache?.get(discordUserId) ?? null;
-  const member = cached ?? (await guild.members?.fetch?.(discordUserId).catch(() => null)) ?? null;
+  // Always force-refresh from Discord so recently granted/revoked role permissions
+  // take effect immediately instead of relying on stale member cache entries.
+  const fetched = guild.members?.fetch
+    ? await guild.members.fetch({ user: discordUserId, force: true }).catch(() => null)
+    : null;
+  const member = fetched ?? guild.members?.cache?.get(discordUserId) ?? null;
   const bitfield = toBitField(member?.permissions);
   if (!bitfield) return 'viewer';
 

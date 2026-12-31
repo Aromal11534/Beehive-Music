@@ -367,9 +367,16 @@ export async function handleSelectMenuInteraction(
     return;
   }
 
+  const sessionErr = musicManager.getActiveSessionConflictError(guildId, interaction.user.id);
+  if (sessionErr) {
+    await interaction.reply({ embeds: [errorEmbed(sessionErr)], ephemeral: true });
+    return;
+  }
+
   await interaction.deferReply();
   try {
     await musicManager.joinChannel(guildId, channelId);
+    musicManager.claimSessionOwner(guildId, interaction.user.id);
     const track: QueueTrack = {
       encoded: picked.encoded,
       title: picked.info.title,

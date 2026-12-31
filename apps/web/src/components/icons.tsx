@@ -12,6 +12,7 @@ export type IconName =
   | 'disc'
   | 'download'
   | 'headphones'
+  | 'image'
   | 'library'
   | 'loader'
   | 'lock'
@@ -20,6 +21,7 @@ export type IconName =
   | 'pause'
   | 'play'
   | 'queue'
+  | 'radio'
   | 'repeat'
   | 'repeat-one'
   | 'search'
@@ -55,6 +57,7 @@ const paths: Record<IconName, ReactElement> = {
   disc: <path d="M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0z M14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z" />,
   download: <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></>,
   headphones: <path d="M4 14v-2a8 8 0 0 1 16 0v2M6 14h2v6H6a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2zM18 14h-2v6h2a2 2 0 0 0 2-2v-2a2 2 0 0 0-2-2z" />,
+  image: <><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></>,
   library: <path d="M5 5h3v14H5zM10.5 5h3v14h-3zM16 6l3 12" />,
   loader: <path d="M21 12a9 9 0 1 1-6.219-8.56" />,
   lock: <path d="M7 11V8a5 5 0 0 1 10 0v3M6 11h12v9H6z" />,
@@ -73,6 +76,15 @@ const paths: Record<IconName, ReactElement> = {
   'list-play': <><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/><path d="m16 12 5 3-5 3v-6Z"/></>,
   'list-plus': <><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></>,
   queue: <path d="M4 7h16M4 12h16M4 17h10" />,
+  radio: (
+    <>
+      <circle cx="12" cy="12" r="2" />
+      <path d="M16.24 7.76a6 6 0 0 1 0 8.49" />
+      <path d="M7.76 16.24a6 6 0 0 1 0-8.49" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+      <path d="M4.93 19.07a10 10 0 0 1 0-14.14" />
+    </>
+  ),
   'refresh-cw': <><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" /></>,
   repeat: <path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" />,
   'repeat-one': <path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3M12 9v6" />,
@@ -98,6 +110,22 @@ export function Icon({ name, className = 'h-5 w-5', ...props }: SVGProps<SVGSVGE
   return (
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
       {paths[name]}
+    </svg>
+  );
+}
+
+export function RadioLiveIcon({ className = 'h-5 w-5', ...props }: SVGProps<SVGSVGElement>) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
+      <circle cx="12" cy="12" r="2" className="radio-wave-dot" fill="currentColor" stroke="none" />
+      <g className="radio-wave-inner">
+        <path d="M16.24 7.76a6 6 0 0 1 0 8.49" />
+        <path d="M7.76 16.24a6 6 0 0 1 0-8.49" />
+      </g>
+      <g className="radio-wave-outer">
+        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+        <path d="M4.93 19.07a10 10 0 0 1 0-14.14" />
+      </g>
     </svg>
   );
 }

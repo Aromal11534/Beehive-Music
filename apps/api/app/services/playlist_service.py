@@ -19,6 +19,7 @@ from app.models.history import PlayHistory
 from app.models.playlist import Playlist, PlaylistTrack
 from app.models.user import User
 from app.schemas.playlist import PlaylistCreate, PlaylistUpdate, PlaylistTrackAdd
+from app.services.importer import MAX_IMPORT_TRACKS
 
 logger = logging.getLogger(__name__)
 SERVER_PLAYLIST_WRITE_ROLES = {"admin", "moderator", "dj"}
@@ -243,7 +244,7 @@ class PlaylistService:
         seen_urls = {track.track_url for track in playlist.tracks}
         original_count = len(playlist.tracks)
         position = self._next_position(playlist)
-        for raw in tracks[:200]:
+        for raw in tracks[:MAX_IMPORT_TRACKS]:
             try:
                 data = PlaylistTrackAdd.model_validate(raw)
                 if data.track_url in seen_urls:
@@ -319,14 +320,16 @@ class PlaylistService:
         if role == "admin":
             return role
         try:
-            discord_guild_id = getattr(getattr(access, "guild", None), "discord_guild_id", None)
+            loaded_guild = access.__dict__.get("guild")
+            discord_guild_id = getattr(loaded_guild, "discord_guild_id", None)
             if not isinstance(discord_guild_id, str) or not discord_guild_id:
                 guild_res = await self.db.execute(
                     select(DiscordGuild.discord_guild_id).where(DiscordGuild.id == access.guild_id)
                 )
                 discord_guild_id = guild_res.scalar_one_or_none()
 
-            discord_user_id = getattr(getattr(access, "user", None), "discord_id", None)
+            loaded_user = access.__dict__.get("user")
+            discord_user_id = getattr(loaded_user, "discord_id", None)
             if not isinstance(discord_user_id, str) or not discord_user_id:
                 user_res = await self.db.execute(
                     select(User.discord_id).where(User.id == user_id)
@@ -352,7 +355,12 @@ class PlaylistService:
 
     async def _get_guild_access(self, user_id: int, guild_id: int) -> UserGuildAccess | None:
         result = await self.db.execute(
-            select(UserGuildAccess).where(
+            select(UserGuildAccess)
+            .options(
+                selectinload(UserGuildAccess.guild),
+                selectinload(UserGuildAccess.user),
+            )
+            .where(
                 UserGuildAccess.user_id == user_id,
                 UserGuildAccess.guild_id == guild_id,
             )
